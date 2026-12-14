@@ -24,6 +24,7 @@ PEERS = {
     "omeganodes": "https://elowenheartbeat.apps.omeganodes.com/",
     "productecho": "https://productecho-heartbeat-python.productecho.com/",
     "nullbin": "https://elowen-heartbeat.nullbin.org/",
+    "wispbyte": "http://78.154.103.28:16077/health",
 }
 
 def ok_token(q):
@@ -53,7 +54,10 @@ def tcp_test(host, port, banner=False):
         out = "connected"
         if banner:
             s.settimeout(4)
-            out = s.recv(80).decode("utf-8", "replace").strip()
+            try:
+                out = s.recv(80).decode("utf-8", "replace").strip() or "connected (empty banner)"
+            except socket.timeout:
+                out = "connected (no banner)"
         s.close()
         return out
     return timed(f)
@@ -170,7 +174,7 @@ def udp_prep():
             return {"node": NODE, "mapped": UDP_STATE["mapped"],
                     "local": UDP_STATE["sock"].getsockname(), "recv": UDP_STATE["recv"][-10:]}
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        sock.bind(("0.0.0.0", 51820)); sock.settimeout(6)
+        sock.bind(("0.0.0.0", int(os.environ.get("MESH_UDP_PORT") or os.environ.get("SERVER_PORT") or 51820))); sock.settimeout(6)
         UDP_STATE["sock"] = sock
     tid = os.urandom(12)
     sock.sendto(struct.pack(">HHI", 0x0001, 0, 0x2112A442) + tid, ("stun.l.google.com", 19302))
