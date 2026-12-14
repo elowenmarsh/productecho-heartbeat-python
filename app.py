@@ -100,7 +100,7 @@ def self_diag(host_header):
          "arch": platform.machine(), "hostname": socket.gethostname(),
          "uid": os.getuid() if hasattr(os, "getuid") else None,
          "cpu": os.cpu_count(), "cwd": os.getcwd(),
-         "env_keys": sorted(os.environ.keys())}
+         "env_key_count": len(os.environ), "env_keys_sample": [k for k in sorted(os.environ) if k in ("PORT","HOSTNAME","KUBERNETES_SERVICE_HOST","PYTHON_VERSION","HOST")] }
     try:
         d["loadavg"] = [round(x, 2) for x in os.getloadavg()]
     except Exception as e:
@@ -161,6 +161,66 @@ def peers_test():
     with ThreadPoolExecutor(len(PEERS)) as ex:
         return dict(ex.map(one, PEERS.items()))
 
+
+UDP_STATE = {"sock": None, "mapped": None, "recv": [], "lock": threading.Lock()}
+
+def udp_prep():
+    with UDP_STATE["lock"]:
+        if UDP_STATE["sock"] is not None and UDP_STATE["mapped"]:
+            return {"node": NODE, "mapped": UDP_STATE["mapped"],
+                    "local": UDP_STATE["sock"].getsockname(), "recv": UDP_STATE["recv"][-10:]}
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.bind(("0.0.0.0", 51820)); sock.settimeout(6)
+        UDP_STATE["sock"] = sock
+    tid = os.urandom(12)
+    sock.sendto(struct.pack(">HHI", 0x0001, 0, 0x2112A442) + tid, ("stun.l.google.com", 19302))
+    mapped = None
+    try:
+        data, _ = sock.recvfrom(2048)
+        off = 20
+        while off + 4 <= len(data):
+            atype, alen = struct.unpack(">HH", data[off:off+4]); val = data[off+4:off+4+alen]
+            if atype in (0x0020, 0x0001) and len(val) >= 8:
+                port = struct.unpack(">H", val[2:4])[0]; ipb = val[4:8]
+                if atype == 0x0020:
+                    port ^= 0x2112
+                    ipb = struct.pack(">I", struct.unpack(">I", ipb)[0] ^ 0x2112A442)
+                mapped = f"{socket.inet_ntoa(ipb)}:{port}"
+            off += 4 + ((alen + 3) // 4) * 4
+    except Exception as e:
+        return {"error": f"{type(e).__name__}: {e}"}
+    UDP_STATE["mapped"] = mapped
+    sock.settimeout(0.5)
+    def listen():
+        while True:
+            try:
+                data, addr = sock.recvfrom(2048)
+                UDP_STATE["recv"].append({"from": f"{addr[0]}:{addr[1]}",
+                    "data": data[:120].decode("utf-8", "replace"),
+                    "at": datetime.now(timezone.utc).isoformat()})
+            except socket.timeout:
+                continue
+            except Exception:
+                break
+    threading.Thread(target=listen, daemon=True).start()
+    return {"node": NODE, "mapped": mapped, "local": sock.getsockname(), "recv": []}
+
+def udp_send(to, msg_text, seconds=6):
+    if UDP_STATE["sock"] is None:
+        udp_prep()
+    sock = UDP_STATE["sock"]
+    host, port = to.rsplit(":", 1); port = int(port)
+    before = len(UDP_STATE["recv"])
+    end = time.time() + seconds; sent = 0
+    while time.time() < end:
+        sock.sendto(f"{msg_text} #{sent} from {NODE}".encode(), (host, port)); sent += 1
+        time.sleep(0.4)
+    time.sleep(1)
+    return {"node": NODE, "mapped": UDP_STATE["mapped"], "sent": sent, "to": to,
+            "recv_new": UDP_STATE["recv"][before:], "recv_all": UDP_STATE["recv"][-20:]}
+
+TCP_ALLOW = {("78.154.103.28", 16077), ("elowenmarsh.falixsrv.me", 26898)}
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     def _json(self, obj, code=200):
@@ -195,6 +255,17 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"node": NODE, "peers": peers_test()})
         if u.path == "/collected":
             return self._json({"collected": COLLECTED[-10:]})
+        if u.path == "/udp-prep":
+            return self._json(udp_prep())
+        if u.path == "/udp-send":
+            return self._json(udp_send((q.get("to") or [""])[0], (q.get("msg") or ["mesh-ping"])[0],
+                                       min(int((q.get("s") or ["6"])[0]), 20)))
+        if u.path == "/tcp-direct":
+            host = (q.get("host") or [""])[0]; port = int((q.get("port") or ["0"])[0])
+            if (host, port) not in TCP_ALLOW:
+                return self._json({"error": "target not allowlisted"}, 403)
+            return self._json({"node": NODE, "target": f"{host}:{port}",
+                               "result": tcp_test(host, port, banner=True)})
         return self._json({"error": "not found"}, 404)
     def do_POST(self):
         u = urlparse(self.path); q = parse_qs(u.query)
