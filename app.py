@@ -1,39 +1,289 @@
-import json
-import os
-import threading
-import time
+# Mesh probe v1 - heartbeat + private-network capability diagnostics.
+# Fixed targets only; no arbitrary proxying. /probe /peers /collect need ?k=<token>.
+import base64, hashlib, json, os, platform, socket, struct, threading, time
+import urllib.request, urllib.error
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlparse, parse_qs
 
-START_TIME = time.time()
+NODE = "productecho"
+TOKEN_HASH = "9e484f521e54369e0639a3f550e74b1334bbe7406c61b59ac3ae4a0121527853"
+TOKEN_PLAIN = ""  # only filled in private repos; empty in public repos
+START = time.time()
+COLLECTED = []
 
+PEERS = {
+    "fadehost": "https://elowenmarsh-heartbeat.fadehost.app/",
+    "reverhost": "https://heartbeat-python-658adc8b.reverhost.com/",
+    "onebit": "https://twilightpaper-0020e.app.onebit.ng/",
+    "pxxl": "https://pxxl-heartbeat-python.pxxlspace.cv/health",
+    "velixir": "https://pythonheartbeat.velixir.run/healthz",
+    "abasthan": "https://knitting-gentle-flamingo.abasthan.app/",
+    "deployxa": "https://deployxa-heartbeat-python.deployxa.online/health",
+    "omeganodes": "https://elowenheartbeat.apps.omeganodes.com/",
+    "productecho": "https://productecho-heartbeat-python.productecho.com/",
+    "nullbin": "https://elowen-heartbeat.nullbin.org/",
+}
 
-def heartbeat():
-    while True:
-        print(f"heartbeat {datetime.now(timezone.utc).isoformat()}", flush=True)
-        time.sleep(60)
+def ok_token(q):
+    k = (q.get("k") or [""])[0]
+    return bool(k) and hashlib.sha256(k.encode()).hexdigest() == TOKEN_HASH
 
+def timed(fn):
+    t = time.time()
+    try:
+        v = fn()
+        return {"ok": True, "ms": round((time.time() - t) * 1000), "v": v}
+    except Exception as e:
+        return {"ok": False, "ms": round((time.time() - t) * 1000), "err": f"{type(e).__name__}: {e}"[:160]}
+
+def _unwrap(r):
+    if r["ok"]: return r["v"]
+    raise RuntimeError(r["err"])
+
+def https_get(url, timeout=12):
+    req = urllib.request.Request(url, headers={"User-Agent": "mesh-probe/1"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return r.status, r.read(300).decode("utf-8", "replace").replace("\n", " ")[:200]
+
+def tcp_test(host, port, banner=False):
+    def f():
+        s = socket.create_connection((host, port), timeout=8)
+        out = "connected"
+        if banner:
+            s.settimeout(4)
+            out = s.recv(80).decode("utf-8", "replace").strip()
+        s.close()
+        return out
+    return timed(f)
+
+def udp_dns():
+    def f():
+        # minimal DNS A query for example.com to 8.8.8.8:53
+        q = struct.pack(">HHHHHH", 0x1234, 0x0100, 1, 0, 0, 0)
+        for part in b"example.com".split(b"."):
+            q += bytes([len(part)]) + part
+        q += b"\x00" + struct.pack(">HH", 1, 1)
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.settimeout(6)
+        s.sendto(q, ("8.8.8.8", 53))
+        data, _ = s.recvfrom(512); s.close()
+        return f"reply {len(data)} bytes"
+    return timed(f)
+
+def udp_stun():
+    def f():
+        import os as _os
+        tid = _os.urandom(12)
+        msg = struct.pack(">HHI", 0x0001, 0, 0x2112A442) + tid
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.settimeout(6)
+        s.sendto(msg, ("stun.l.google.com", 19302))
+        data, _ = s.recvfrom(512); s.close()
+        # parse XOR-MAPPED-ADDRESS (0x0020) / MAPPED-ADDRESS (0x0001)
+        off = 20
+        while off + 4 <= len(data):
+            atype, alen = struct.unpack(">HH", data[off:off+4]); val = data[off+4:off+4+alen]
+            if atype in (0x0020, 0x0001) and len(val) >= 8:
+                port = struct.unpack(">H", val[2:4])[0]
+                ip = socket.inet_ntoa(val[4:8])
+                if atype == 0x0020:
+                    port ^= 0x2112
+                    ip = socket.inet_ntoa(struct.pack(">I", struct.unpack(">I", val[4:8])[0] ^ 0x2112A442))
+                return f"mapped {ip}:{port}"
+            off += 4 + ((alen + 3) // 4) * 4
+        return f"reply {len(data)} bytes, no mapped addr"
+    return timed(f)
+
+def self_diag(host_header):
+    d = {"node": NODE, "host_header": host_header, "utc": datetime.now(timezone.utc).isoformat(),
+         "uptime_s": round(time.time() - START), "python": platform.python_version(),
+         "arch": platform.machine(), "hostname": socket.gethostname(),
+         "uid": os.getuid() if hasattr(os, "getuid") else None,
+         "cpu": os.cpu_count(), "cwd": os.getcwd(),
+         "env_keys": sorted(os.environ.keys())}
+    try:
+        d["loadavg"] = [round(x, 2) for x in os.getloadavg()]
+    except Exception as e:
+        d["loadavg"] = str(e)
+    for p in ("/proc/meminfo", "/proc/self/status"):
+        try:
+            txt = open(p).read()
+            if "meminfo" in p:
+                d["mem"] = {l.split(":")[0]: l.split(":")[1].strip() for l in txt.splitlines()[:3]}
+            else:
+                d["caps"] = {l.split(":")[0]: l.split(":")[1].strip() for l in txt.splitlines()
+                             if l.startswith(("CapEff", "CapBnd", "Seccomp", "NoNewPrivs"))}
+        except Exception as e:
+            d[p] = f"{type(e).__name__}: {e}"
+    d["tun_exists"] = os.path.exists("/dev/net/tun")
+    def tun_open():
+        fd = os.open("/dev/net/tun", os.O_RDWR); os.close(fd); return "openable"
+    d["tun_open"] = timed(tun_open) if d["tun_exists"] else {"ok": False, "err": "absent"}
+    def bind_test(proto, port):
+        def f():
+            s = socket.socket(socket.AF_INET, proto)
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            s.bind(("0.0.0.0", port)); s.close(); return "bound"
+        return timed(f)
+    d["bind_tcp_51820"] = bind_test(socket.SOCK_STREAM, 51820)
+    d["bind_udp_51820"] = bind_test(socket.SOCK_DGRAM, 51820)
+    def writable(path):
+        def f():
+            p = os.path.join(path, ".mesh-probe-tmp")
+            open(p, "w").write("x"); os.remove(p); return "writable"
+        return timed(f)
+    d["cwd_writable"] = writable(os.getcwd())
+    d["tmp_writable"] = writable("/tmp")
+    try:
+        st = os.statvfs(os.getcwd())
+        d["disk_free_mb"] = round(st.f_bavail * st.f_frsize / 1048576)
+    except Exception as e:
+        d["disk_free_mb"] = str(e)
+    tests = {
+        "egress_ip": lambda: https_get("https://api.ipify.org")[1],
+        "https_github": lambda: https_get("https://github.com/")[0],
+        "dns_resolve": lambda: sorted({x[4][0] for x in socket.getaddrinfo("example.com", 443)}),
+        "tcp_1.1.1.1_53": lambda: _unwrap(tcp_test("1.1.1.1", 53)),
+        "tcp_github_22": lambda: _unwrap(tcp_test("github.com", 22, banner=True)),
+        "tcp_github_8443": lambda: _unwrap(tcp_test("github.com", 8443)),
+        "udp_dns_8.8.8.8": lambda: _unwrap(udp_dns()),
+        "udp_stun": lambda: _unwrap(udp_stun()),
+    }
+    with ThreadPoolExecutor(len(tests)) as ex:
+        futs = {k: ex.submit(timed, v) for k, v in tests.items()}
+        d["outbound"] = {k: f.result() for k, f in futs.items()}
+    return d
+
+def peers_test():
+    def one(item):
+        name, url = item
+        return name, timed(lambda: https_get(url, timeout=20))
+    with ThreadPoolExecutor(len(PEERS)) as ex:
+        return dict(ex.map(one, PEERS.items()))
 
 class Handler(BaseHTTPRequestHandler):
-    def do_GET(self):
-        body = json.dumps({
-            "status": "ok",
-            "service": "productecho-heartbeat-python",
-            "time_utc": datetime.now(timezone.utc).isoformat(),
-            "uptime_seconds": int(time.time() - START_TIME),
-        }).encode()
-        self.send_response(200)
+    protocol_version = "HTTP/1.1"
+    def _json(self, obj, code=200):
+        body = json.dumps(obj).encode()
+        self.send_response(code)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
+    def do_GET(self):
+        u = urlparse(self.path); q = parse_qs(u.query)
+        if u.path in ("/", "/health", "/heartbeat"):
+            return self._json({"status": "ok", "service": NODE, "probe": "mesh-v1",
+                               "time_utc": datetime.now(timezone.utc).isoformat(),
+                               "uptime_seconds": round(time.time() - START)})
+        if u.path == "/ws":
+            return self._ws()
+        if u.path == "/hold":
+            s = min(int((q.get("s") or ["10"])[0]), 120)
+            self.send_response(200); self.send_header("Content-Type", "text/plain")
+            self.send_header("Transfer-Encoding", "chunked"); self.end_headers()
+            for i in range(s):
+                chunk = f"tick {i}\n".encode()
+                self.wfile.write(b"%x\r\n%s\r\n" % (len(chunk), chunk)); self.wfile.flush()
+                time.sleep(1)
+            self.wfile.write(b"0\r\n\r\n"); return
+        if not ok_token(q):
+            return self._json({"error": "unauthorized"}, 401)
+        if u.path == "/probe":
+            return self._json(self_diag(self.headers.get("Host", "")))
+        if u.path == "/peers":
+            return self._json({"node": NODE, "peers": peers_test()})
+        if u.path == "/collected":
+            return self._json({"collected": COLLECTED[-10:]})
+        return self._json({"error": "not found"}, 404)
+    def do_POST(self):
+        u = urlparse(self.path); q = parse_qs(u.query)
+        n = int(self.headers.get("Content-Length") or 0)
+        body = self.rfile.read(min(n, 262144)) if n else b""
+        if u.path == "/echo":
+            return self._json({"echo_bytes": len(body), "sha256": hashlib.sha256(body).hexdigest()})
+        if not ok_token(q):
+            return self._json({"error": "unauthorized"}, 401)
+        if u.path == "/collect":
+            try:
+                COLLECTED.append({"at": datetime.now(timezone.utc).isoformat(),
+                                  "from": self.client_address[0],
+                                  "report": json.loads(body or b"{}")})
+                return self._json({"stored": len(COLLECTED)})
+            except Exception as e:
+                return self._json({"error": str(e)}, 400)
+        return self._json({"error": "not found"}, 404)
+    def _ws(self):
+        key = self.headers.get("Sec-WebSocket-Key", "")
+        if not key:
+            return self._json({"error": "websocket upgrade required"}, 426)
+        accept = base64.b64encode(hashlib.sha1(
+            (key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
+        self.send_response(101, "Switching Protocols")
+        self.send_header("Upgrade", "websocket"); self.send_header("Connection", "Upgrade")
+        self.send_header("Sec-WebSocket-Accept", accept); self.end_headers()
+        self.close_connection = True
+        try:
+            while True:
+                hdr = self.rfile.read(2)
+                if len(hdr) < 2: break
+                ln = hdr[1] & 0x7F; masked = hdr[1] & 0x80
+                if ln == 126: ln = struct.unpack(">H", self.rfile.read(2))[0]
+                elif ln == 127: ln = struct.unpack(">Q", self.rfile.read(8))[0]
+                mask = self.rfile.read(4) if masked else b""
+                payload = bytearray(self.rfile.read(ln))
+                if masked:
+                    for i in range(len(payload)): payload[i] ^= mask[i % 4]
+                if hdr[0] & 0x0F == 8: break
+                out = bytes(payload)
+                frame = bytes([0x81, len(out)]) + out if len(out) < 126 else \
+                    bytes([0x81, 126]) + struct.pack(">H", len(out)) + out
+                self.wfile.write(frame); self.wfile.flush()
+        except Exception:
+            pass
+    def log_message(self, *a):
+        pass
 
-    def log_message(self, format, *args):
-        print(f"{self.address_string()} - {format % args}", flush=True)
+# WSGI shim for gunicorn-style platforms (no /ws there)
+def app(environ, start_response):
+    path = environ.get("PATH_INFO", "/")
+    q = parse_qs(environ.get("QUERY_STRING", ""))
+    if path in ("/", "/health", "/heartbeat"):
+        obj, code = {"status": "ok", "service": NODE, "probe": "mesh-v1-wsgi",
+                     "uptime_seconds": round(time.time() - START)}, "200 OK"
+    elif not ok_token(q):
+        obj, code = {"error": "unauthorized"}, "401 Unauthorized"
+    elif path == "/probe":
+        obj, code = self_diag(environ.get("HTTP_HOST", "")), "200 OK"
+    elif path == "/peers":
+        obj, code = {"node": NODE, "peers": peers_test()}, "200 OK"
+    else:
+        obj, code = {"error": "not found"}, "404 Not Found"
+    body = json.dumps(obj).encode()
+    start_response(code, [("Content-Type", "application/json"),
+                          ("Content-Length", str(len(body)))])
+    return [body]
 
+def worker_report():
+    """Worker-only nodes (no ingress): report diag+peers to collector, then heartbeat."""
+    collector = "https://productecho-heartbeat-python.productecho.com/collect?k=" + TOKEN_PLAIN
+    while True:
+        try:
+            report = {"node": NODE, "diag": self_diag(""), "peers": peers_test()}
+            req = urllib.request.Request(collector, data=json.dumps(report).encode(),
+                                         headers={"Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=30) as r:
+                print("mesh report stored:", r.read(120), flush=True)
+        except Exception as e:
+            print("mesh report failed:", type(e).__name__, e, flush=True)
+        for _ in range(30):
+            print(f"heartbeat {datetime.now(timezone.utc).isoformat()}", flush=True)
+            time.sleep(60)
 
 if __name__ == "__main__":
-    port = int(os.environ.get("PORT", "8000"))
-    threading.Thread(target=heartbeat, daemon=True).start()
-    print(f"listening on 0.0.0.0:{port}", flush=True)
-    ThreadingHTTPServer(("0.0.0.0", port), Handler).serve_forever()
+    if os.environ.get("MESH_WORKER") == "1" or False:
+        worker_report()
+    else:
+        port = int(os.environ.get("PORT", "8000"))
+        print(f"{NODE} mesh probe listening on 0.0.0.0:{port}", flush=True)
+        ThreadingHTTPServer(("0.0.0.0", port), Handler).serve_forever()
