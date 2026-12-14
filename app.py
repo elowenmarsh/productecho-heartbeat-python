@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
-NODE = "productecho"
+NODE = os.environ.get("MESH_NODE", "productecho")
 TOKEN_HASH = "9e484f521e54369e0639a3f550e74b1334bbe7406c61b59ac3ae4a0121527853"
 TOKEN_PLAIN = ""  # only filled in private repos; empty in public repos
 START = time.time()
@@ -221,6 +221,98 @@ def udp_send(to, msg_text, seconds=6):
 
 TCP_ALLOW = {("78.154.103.28", 16077), ("elowenmarsh.falixsrv.me", 26898)}
 
+
+# ---- app-layer mesh: hub (ProductEcho) + leaves (outbound long-poll) ----
+MESH_HUB_URL = "https://productecho-heartbeat-python.productecho.com"
+MESH = {"nodes": {}, "queues": {}, "cond": threading.Condition()}
+
+def mesh_register(node, caps=None):
+    with MESH["cond"]:
+        MESH["nodes"][node] = {"last_seen": datetime.now(timezone.utc).isoformat(), "caps": caps or {}}
+        MESH["queues"].setdefault(node, [])
+        MESH["cond"].notify_all()
+    return {"ok": True, "nodes": list(MESH["nodes"].keys())}
+
+def mesh_send(frm, to, typ, payload, mid=None):
+    msg = {"id": mid or f"{int(time.time()*1000)}-{frm}", "from": frm, "to": to,
+           "type": typ, "payload": payload, "at": datetime.now(timezone.utc).isoformat()}
+    with MESH["cond"]:
+        if to == "hub":
+            reply = {"id": msg["id"], "from": "hub", "to": frm, "type": "pong" if typ == "ping" else "echo",
+                     "payload": {"echo": payload, "hub_node": NODE, "nodes": list(MESH["nodes"].keys())},
+                     "at": datetime.now(timezone.utc).isoformat()}
+            MESH["queues"].setdefault(frm, []).append(reply)
+        else:
+            q = MESH["queues"].setdefault(to, [])
+            q.append(msg); del q[:-50]
+        MESH["cond"].notify_all()
+    return {"ok": True, "id": msg["id"], "queued_for": to}
+
+def mesh_poll(node, wait=20):
+    deadline = time.time() + wait
+    with MESH["cond"]:
+        MESH["nodes"].setdefault(node, {})["last_seen"] = datetime.now(timezone.utc).isoformat()
+        while not MESH["queues"].get(node):
+            left = deadline - time.time()
+            if left <= 0:
+                return {"node": node, "messages": []}
+            MESH["cond"].wait(timeout=left)
+        msgs = MESH["queues"][node][:20]
+        del MESH["queues"][node][:len(msgs)]
+        return {"node": node, "messages": msgs}
+
+def mesh_http(path, data=None, timeout=30):
+    url = MESH_HUB_URL + path + ("&" if "?" in path else "?") + "k=" + TOKEN_PLAIN
+    req = urllib.request.Request(url, data=json.dumps(data).encode() if data is not None else None,
+                                 headers={"Content-Type": "application/json", "User-Agent": "mesh-leaf/1"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read().decode())
+
+def mesh_leaf_loop():
+    if not TOKEN_PLAIN or NODE == "productecho":
+        return
+    while True:
+        try:
+            mesh_http("/mesh/register", {"node": NODE, "caps": {"arch": platform.machine()}})
+            while True:
+                res = mesh_http(f"/mesh/poll?node={NODE}&wait=20", timeout=35)
+                for m in res.get("messages", []):
+                    if m["type"] in ("ping", "echo"):
+                        mesh_http("/mesh/send", {"from": NODE, "to": m["from"],
+                            "type": "pong" if m["type"] == "ping" else "echo", "id": m["id"],
+                            "payload": {"echo": m["payload"], "node": NODE,
+                                        "uptime_s": round(time.time() - START)}})
+                    elif m["type"] == "diag":
+                        mesh_http("/mesh/send", {"from": NODE, "to": m["from"], "type": "diag-result",
+                            "id": m["id"], "payload": self_diag("")})
+        except Exception as e:
+            print("mesh leaf error:", type(e).__name__, e, flush=True)
+            time.sleep(15)
+
+def exec_test():
+    import shutil, subprocess
+    out = {}
+    def copy_exec():
+        dst = "/tmp/mesh-python-copy"
+        shutil.copy(sys_executable(), dst); os.chmod(dst, 0o755)
+        r = subprocess.run([dst, "--version"], capture_output=True, text=True, timeout=15)
+        return (r.stdout + r.stderr).strip()
+    out["copy_python_exec_tmp"] = timed(copy_exec)
+    def busybox():
+        arch = platform.machine()
+        url = {"x86_64": "https://busybox.net/downloads/binaries/1.35.0-x86_64-linux-musl/busybox",
+               "aarch64": "https://busybox.net/downloads/binaries/1.35.0-aarch64-linux-musl/busybox"}.get(arch)
+        if not url: raise RuntimeError(f"no busybox for {arch}")
+        data = urllib.request.urlopen(url, timeout=60).read()
+        dst = "/tmp/mesh-busybox"; open(dst, "wb").write(data); os.chmod(dst, 0o755)
+        r = subprocess.run([dst, "echo", "busybox-ok", arch], capture_output=True, text=True, timeout=15)
+        return {"bytes": len(data), "out": r.stdout.strip(), "rc": r.returncode}
+    out["download_busybox_exec"] = timed(busybox)
+    return out
+
+def sys_executable():
+    import sys; return sys.executable
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     def _json(self, obj, code=200):
@@ -255,6 +347,13 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"node": NODE, "peers": peers_test()})
         if u.path == "/collected":
             return self._json({"collected": COLLECTED[-10:]})
+        if u.path == "/mesh/poll":
+            return self._json(mesh_poll((q.get("node") or ["anon"])[0],
+                                        min(int((q.get("wait") or ["20"])[0]), 30)))
+        if u.path == "/mesh/nodes":
+            return self._json({"nodes": MESH["nodes"]})
+        if u.path == "/exec-test":
+            return self._json({"node": NODE, "exec": exec_test()})
         if u.path == "/udp-prep":
             return self._json(udp_prep())
         if u.path == "/udp-send":
@@ -275,6 +374,13 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"echo_bytes": len(body), "sha256": hashlib.sha256(body).hexdigest()})
         if not ok_token(q):
             return self._json({"error": "unauthorized"}, 401)
+        if u.path == "/mesh/register":
+            d = json.loads(body or b"{}")
+            return self._json(mesh_register(d.get("node", "anon"), d.get("caps")))
+        if u.path == "/mesh/send":
+            d = json.loads(body or b"{}")
+            return self._json(mesh_send(d.get("from", "anon"), d.get("to", "hub"),
+                                        d.get("type", "echo"), d.get("payload"), d.get("id")))
         if u.path == "/collect":
             try:
                 COLLECTED.append({"at": datetime.now(timezone.utc).isoformat(),
@@ -315,6 +421,8 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
 
+threading.Thread(target=mesh_leaf_loop, daemon=True).start()
+
 # WSGI shim for gunicorn-style platforms (no /ws there)
 def app(environ, start_response):
     path = environ.get("PATH_INFO", "/")
@@ -352,6 +460,7 @@ def worker_report():
             time.sleep(60)
 
 if __name__ == "__main__":
+    threading.Thread(target=mesh_leaf_loop, daemon=True).start()
     if os.environ.get("MESH_WORKER") == "1" or False:
         worker_report()
     else:
