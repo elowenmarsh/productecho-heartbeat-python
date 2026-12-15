@@ -694,6 +694,8 @@ class Handler(BaseHTTPRequestHandler):
 threading.Thread(target=mesh_leaf_loop, daemon=True).start()
 
 # WSGI shim for gunicorn-style platforms (no /ws there)
+threading.Thread(target=mesh_leaf_loop, daemon=True).start()
+
 def app(environ, start_response):
     path = environ.get("PATH_INFO", "/")
     q = parse_qs(environ.get("QUERY_STRING", ""))
@@ -712,6 +714,18 @@ def app(environ, start_response):
         obj, code = {"nodes": MESH["nodes"]}, "200 OK"
     elif path == "/exec-test":
         obj, code = {"node": NODE, "exec": exec_test()}, "200 OK"
+    elif path == "/ts-status":
+        obj, code = {"node": NODE, "ts": ts_status()}, "200 OK"
+    elif path == "/ts-up" and environ.get("REQUEST_METHOD") == "POST":
+        length = int(environ.get("CONTENT_LENGTH") or 0)
+        d = json.loads(environ["wsgi.input"].read(length) or b"{}")
+        def run():
+            try:
+                TS_PROC["result"] = ts_up(d["login_server"], d["authkey"], d.get("hostname", NODE))
+            except Exception as e:
+                TS_PROC["result"] = {"error": type(e).__name__}
+        threading.Thread(target=run, daemon=True).start()
+        obj, code = {"started": True, "node": NODE}, "200 OK"
     elif path in ("/mesh/register", "/mesh/send", "/collect"):
         length = int(environ.get("CONTENT_LENGTH") or 0)
         d = json.loads(environ["wsgi.input"].read(length) or b"{}")
