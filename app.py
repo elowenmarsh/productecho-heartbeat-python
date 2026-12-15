@@ -299,6 +299,20 @@ def mesh_leaf_loop():
                                 "type": "pong" if m["type"] == "ping" else "echo", "id": m["id"],
                                 "payload": {"echo": m["payload"], "node": NODE,
                                             "uptime_s": round(time.time() - START)}}, base=base)
+                        elif m["type"] == "ts-up":
+                            pl = m["payload"] or {}
+                            def run_ts(pl=pl, m=m, base=base):
+                                try:
+                                    res = ts_up(pl["ls"], pl["ak"], pl.get("hn", NODE))
+                                except Exception as e:
+                                    res = {"error": f"{type(e).__name__}: {e}"}
+                                TS_PROC["result"] = res
+                                try:
+                                    mesh_http("/mesh/send", {"from": NODE, "to": m["from"],
+                                        "type": "ts-up-result", "id": m["id"], "payload": res}, base=base)
+                                except Exception:
+                                    pass
+                            threading.Thread(target=run_ts, daemon=True).start()
                         elif m["type"] == "diag":
                             mesh_http("/mesh/send", {"from": NODE, "to": m["from"], "type": "diag-result",
                                 "id": m["id"], "payload": self_diag("")}, base=base)
