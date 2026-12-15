@@ -105,6 +105,7 @@ def handle_client(conn):
             buf += chunk
         head, _, rest = buf.partition(b"\r\n\r\n")
         lines = head.decode("iso-8859-1").split("\r\n")
+        print("REQ", lines[0][:200], flush=True)
         method, target = lines[0].split(" ")[:2]
         u = urlparse(target)
         if u.path.startswith("/mesh-admin/") or u.path in ("/", "/healthz"):
