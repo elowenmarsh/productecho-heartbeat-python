@@ -444,6 +444,49 @@ log:
     out["log_tail"] = log.strip().splitlines()[-8:]
     return out
 
+
+TS_PROC = {"proc": None}
+def ts_up(login_server, authkey, hostname):
+    import subprocess, tarfile, io
+    arch = {"x86_64": "amd64", "aarch64": "arm64"}[platform.machine()]
+    ver = "1.82.5"
+    base = os.path.join(os.getcwd(), f"tailscale_{ver}_{arch}")
+    if not os.path.exists(os.path.join(base, "tailscaled")):
+        url = f"https://pkgs.tailscale.com/stable/tailscale_{ver}_{arch}.tgz"
+        data = urllib.request.urlopen(url, timeout=180).read()
+        tf = tarfile.open(fileobj=io.BytesIO(data), mode="r:gz")
+        tf.extractall(os.getcwd())
+    for name in ("tailscaled", "tailscale"):
+        os.chmod(os.path.join(base, name), 0o755)
+    state = os.path.join(os.getcwd(), "ts-state"); os.makedirs(state, exist_ok=True)
+    sock = os.path.join(state, "sock")
+    if TS_PROC["proc"] is None or TS_PROC["proc"].poll() is not None:
+        TS_PROC["proc"] = subprocess.Popen(
+            [os.path.join(base, "tailscaled"), "--tun=userspace-networking",
+             f"--statedir={state}", "--socks5-server=127.0.0.1:1055", f"--socket={sock}"],
+            stdout=open(os.path.join(state, "tailscaled.log"), "ab"),
+            stderr=subprocess.STDOUT)
+        time.sleep(5)
+    args = [os.path.join(base, "tailscale"), f"--socket={sock}", "up",
+            f"--login-server={login_server}", f"--authkey={authkey}",
+            f"--hostname={hostname}", "--accept-dns=false"]
+    r = subprocess.run(args, capture_output=True, text=True, timeout=90)
+    st = subprocess.run([os.path.join(base, "tailscale"), f"--socket={sock}", "status"],
+                        capture_output=True, text=True, timeout=30)
+    return {"up_rc": r.returncode, "up_out": (r.stdout + r.stderr).strip()[-500:],
+            "status": (st.stdout + st.stderr).strip()[:1000]}
+
+def ts_status():
+    import subprocess
+    arch = {"x86_64": "amd64", "aarch64": "arm64"}[platform.machine()]
+    base = os.path.join(os.getcwd(), f"tailscale_1.82.5_{arch}")
+    sock = os.path.join(os.getcwd(), "ts-state", "sock")
+    if not os.path.exists(os.path.join(base, "tailscale")):
+        return {"error": "not installed"}
+    st = subprocess.run([os.path.join(base, "tailscale"), f"--socket={sock}", "status"],
+                        capture_output=True, text=True, timeout=30)
+    return {"rc": st.returncode, "status": (st.stdout + st.stderr).strip()[:1500]}
+
 def sys_executable():
     import sys; return sys.executable
 
@@ -490,6 +533,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"node": NODE, "exec": exec_test()})
         if u.path == "/tailscale-test":
             return self._json({"node": NODE, "tailscale": timed(tailscale_test)})
+        if u.path == "/ts-status":
+            return self._json({"node": NODE, "ts": timed(ts_status)})
         if u.path == "/headscale-test":
             return self._json({"node": NODE, "headscale": timed(headscale_test)})
         if u.path == "/udp-prep":
@@ -512,6 +557,10 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"echo_bytes": len(body), "sha256": hashlib.sha256(body).hexdigest()})
         if not ok_token(q):
             return self._json({"error": "unauthorized"}, 401)
+        if u.path == "/ts-up":
+            d = json.loads(body or b"{}")
+            return self._json(timed(lambda: ts_up(d["login_server"], d["authkey"],
+                                                  d.get("hostname", NODE))))
         if u.path == "/mesh/register":
             d = json.loads(body or b"{}")
             return self._json(mesh_register(d.get("node", "anon"), d.get("caps")))
