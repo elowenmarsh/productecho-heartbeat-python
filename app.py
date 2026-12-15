@@ -502,6 +502,37 @@ def ts_status():
                         capture_output=True, text=True, timeout=30)
     return {"rc": st.returncode, "status": (st.stdout + st.stderr).strip()[:1500], "up_result": TS_PROC.get("result")}
 
+
+def ffmpeg_test():
+    import subprocess, tarfile, io
+    dst = os.path.join(os.getcwd(), "ffmpeg")
+    if not os.path.exists(dst):
+        url = "https://johnvansickle.com/ffmpeg/releases/ffmpeg-release-amd64-static.tar.xz"
+        data = urllib.request.urlopen(url, timeout=300).read()
+        tf = tarfile.open(fileobj=io.BytesIO(data), mode="r:xz")
+        for m in tf.getmembers():
+            if m.name.endswith("/ffmpeg") and m.isfile():
+                open(dst, "wb").write(tf.extractfile(m).read()); break
+        os.chmod(dst, 0o755)
+    r = subprocess.run([dst, "-version"], capture_output=True, text=True, timeout=30)
+    out = {"version": (r.stdout + r.stderr).splitlines()[0][:120]}
+    sample = os.path.join(os.getcwd(), "sample.mp4")
+    t0 = time.time()
+    r = subprocess.run([dst, "-y", "-f", "lavfi", "-i",
+                        "testsrc2=size=832x480:rate=24:duration=5",
+                        "-c:v", "libx264", "-preset", "veryfast", sample],
+                       capture_output=True, text=True, timeout=300)
+    out["gen_5s_480p"] = {"rc": r.returncode, "sec": round(time.time() - t0, 1),
+                          "bytes": os.path.getsize(sample) if os.path.exists(sample) else 0}
+    up = os.path.join(os.getcwd(), "sample-720p.mp4")
+    t0 = time.time()
+    r = subprocess.run([dst, "-y", "-i", sample, "-vf", "scale=1280:720:flags=lanczos",
+                        "-c:v", "libx264", "-preset", "veryfast", up],
+                       capture_output=True, text=True, timeout=300)
+    out["upscale_720p"] = {"rc": r.returncode, "sec": round(time.time() - t0, 1),
+                           "bytes": os.path.getsize(up) if os.path.exists(up) else 0}
+    return out
+
 def sys_executable():
     import sys; return sys.executable
 
@@ -548,6 +579,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"node": NODE, "exec": exec_test()})
         if u.path == "/tailscale-test":
             return self._json({"node": NODE, "tailscale": timed(tailscale_test)})
+        if u.path == "/ffmpeg-test":
+            return self._json({"node": NODE, "ffmpeg": timed(ffmpeg_test)})
         if u.path == "/ts-status":
             return self._json({"node": NODE, "ts": timed(ts_status)})
         if u.path == "/headscale-test":
