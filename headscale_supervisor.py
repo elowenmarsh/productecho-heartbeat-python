@@ -158,7 +158,8 @@ def mesh_admin_loop():
           "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131 Safari/537.36"}
     def call(path, payload=None, timeout=30):
         data = json.dumps(payload).encode() if payload is not None else None
-        req = urllib.request.Request(f"{hub}{path}?k={token}", data=data, headers=UA)
+        sep = "&" if "?" in path else "?"
+        req = urllib.request.Request(f"{hub}{path}{sep}k={token}", data=data, headers=UA)
         return json.loads(urllib.request.urlopen(req, timeout=timeout).read())
     while True:
         try:
