@@ -787,6 +787,20 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"error": "key window closed"}, 403)
             return self._json({"ak": KEY_INTAKE.get("ak", ""), "sk": KEY_INTAKE.get("sk", ""),
                                "bucket": KEY_INTAKE.get("bucket"), "endpoint": KEY_INTAKE.get("endpoint")})
+        if _u.path == "/presign":
+            if not ok_token(_q):
+                auth_fail(self.client_address[0])
+                return self._json({"error": "unauthorized"}, 401)
+            obj = (_q.get("obj") or [""])[0]
+            method = (_q.get("method") or ["PUT"])[0].upper()
+            if method not in ("PUT", "GET") or not (obj.startswith("mv-backup/") or obj.startswith("mesh-test/")):
+                return self._json({"error": "obj/method not allowed"}, 403)
+            if not key_pull_allowed(self.client_address[0], "presign"):
+                return self._json({"error": "key window closed"}, 403)
+            url = s3_presign(method, KEY_INTAKE.get("endpoint"), KEY_INTAKE.get("bucket"), obj,
+                             (KEY_INTAKE.get("ak") or "").strip(), (KEY_INTAKE.get("sk") or "").strip(),
+                             expires=min(int((_q.get("exp") or ["604800"])[0]), 604800))
+            return self._json({"url": url, "obj": obj, "method": method})
         if _u.path == "/key-status":
             if not ok_token(_q):
                 return self._json({"error": "unauthorized"}, 401)
@@ -983,6 +997,18 @@ def app(environ, start_response):
         start_response("200 OK", [("Content-Type", "text/html"),
                                   ("Content-Length", str(len(html)))])
         return [html]
+    elif path == "/presign":
+        obj_name = (q.get("obj") or [""])[0]
+        method = (q.get("method") or ["PUT"])[0].upper()
+        if method not in ("PUT", "GET") or not (obj_name.startswith("mv-backup/") or obj_name.startswith("mesh-test/")):
+            obj, code = {"error": "obj/method not allowed"}, "403 Forbidden"
+        elif key_pull_allowed(environ.get("REMOTE_ADDR", ""), "presign"):
+            url = s3_presign(method, KEY_INTAKE.get("endpoint"), KEY_INTAKE.get("bucket"), obj_name,
+                             (KEY_INTAKE.get("ak") or "").strip(), (KEY_INTAKE.get("sk") or "").strip(),
+                             expires=min(int((q.get("exp") or ["604800"])[0]), 604800))
+            obj, code = {"url": url, "obj": obj_name, "method": method}, "200 OK"
+        else:
+            obj, code = {"error": "key window closed"}, "403 Forbidden"
     elif path == "/key-status":
         obj, code = {"has_key": bool(KEY_INTAKE.get("ak")), "bucket": KEY_INTAKE.get("bucket"),
                      "ak_prefix": (KEY_INTAKE.get("ak") or "")[:4],
