@@ -335,9 +335,9 @@ def mesh_leaf_loop():
                                 req = urllib.request.Request((pl.get("hub") or base) + "/key-pull?k=" + TOKEN_PLAIN,
                                                              headers={"User-Agent": "Mozilla/5.0"})
                                 kd = json.loads(urllib.request.urlopen(req, timeout=30).read())
-                                put = s3_request("PUT", kd["endpoint"], kd["bucket"], pl.get("key", "mesh-test/hello.txt"),
+                                put = s3_request("PUT", pl.get("endpoint") or kd["endpoint"], "" if pl.get("virtual") else kd["bucket"], pl.get("key", "mesh-test/hello.txt"),
                                                  kd["ak"].strip(), kd["sk"].strip(), pl.get("body", "mesh-storage-test").encode(), pl.get("region", "auto"))
-                                get = s3_request("GET", kd["endpoint"], kd["bucket"], pl.get("key", "mesh-test/hello.txt"),
+                                get = s3_request("GET", pl.get("endpoint") or kd["endpoint"], "" if pl.get("virtual") else kd["bucket"], pl.get("key", "mesh-test/hello.txt"),
                                                  kd["ak"].strip(), kd["sk"].strip(), b"", pl.get("region", "auto"))
                                 res = {"put": put, "get": get, "bucket": kd["bucket"]}
                             except Exception as e:
@@ -637,7 +637,7 @@ def s3_request(method, endpoint, bucket, key, access, secret, body=b"", region="
     host = endpoint.replace("https://", "").replace("http://", "").strip("/")
     now = dt.datetime.now(dt.timezone.utc)
     amzdate = now.strftime("%Y%m%dT%H%M%SZ"); datestamp = now.strftime("%Y%m%d")
-    uri = f"/{bucket}/{key}"
+    uri = f"/{bucket}/{key}" if bucket else f"/{key}"
     payload_hash = hashlib.sha256(body).hexdigest()
     headers = {"host": host, "x-amz-content-sha256": payload_hash, "x-amz-date": amzdate}
     signed = ";".join(sorted(headers))
@@ -664,7 +664,7 @@ def s3_presign(method, endpoint, bucket, key, access, secret, expires=604800, re
     now = dt.datetime.now(dt.timezone.utc)
     amzdate = now.strftime("%Y%m%dT%H%M%SZ"); datestamp = now.strftime("%Y%m%d")
     scope = f"{datestamp}/{region}/s3/aws4_request"
-    uri = f"/{bucket}/{key}"
+    uri = f"/{bucket}/{key}" if bucket else f"/{key}"
     qs = {"X-Amz-Algorithm": "AWS4-HMAC-SHA256", "X-Amz-Credential": f"{access}/{scope}",
           "X-Amz-Date": amzdate, "X-Amz-Expires": str(expires), "X-Amz-SignedHeaders": "host"}
     canon_qs = "&".join(f"{quote(k, safe='')}={quote(v, safe='')}" for k, v in sorted(qs.items()))
