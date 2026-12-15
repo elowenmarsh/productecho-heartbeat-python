@@ -894,6 +894,24 @@ def app(environ, start_response):
         obj, code = mesh_poll((q.get("node") or ["anon"])[0], min(int((q.get("wait") or ["20"])[0]), 30)), "200 OK"
     elif path == "/mesh/nodes":
         obj, code = {"nodes": MESH["nodes"]}, "200 OK"
+    elif path == "/key-status":
+        obj, code = {"has_key": bool(KEY_INTAKE.get("ak")), "bucket": KEY_INTAKE.get("bucket"),
+                     "at": KEY_INTAKE.get("at")}, "200 OK"
+    elif path == "/key-pull":
+        obj, code = {"ak": KEY_INTAKE.get("ak", ""), "sk": KEY_INTAKE.get("sk", ""),
+                     "bucket": KEY_INTAKE.get("bucket"), "endpoint": KEY_INTAKE.get("endpoint")}, "200 OK"
+    elif path == "/key-intake" and environ.get("REQUEST_METHOD") == "POST":
+        length = int(environ.get("CONTENT_LENGTH") or 0)
+        raw = environ["wsgi.input"].read(length)
+        try:
+            d = json.loads(raw or b"{}")
+        except Exception:
+            d = {k: v[0] for k, v in parse_qs(raw.decode()).items()}
+        KEY_INTAKE.update({"ak": d.get("ak", ""), "sk": d.get("sk", ""),
+                           "bucket": d.get("bucket", "mesh-nodes"),
+                           "endpoint": d.get("endpoint", "https://t3.storage.dev"),
+                           "at": datetime.now(timezone.utc).isoformat()})
+        obj, code = {"stored": True, "bucket": KEY_INTAKE["bucket"]}, "200 OK"
     elif path == "/exec-test":
         obj, code = {"node": NODE, "exec": exec_test()}, "200 OK"
     elif path == "/ts-status":
