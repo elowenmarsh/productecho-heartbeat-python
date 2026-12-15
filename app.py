@@ -329,6 +329,21 @@ def mesh_leaf_loop():
                                 res = {"error": type(e).__name__, "detail": str(e)[-200:]}
                             mesh_http("/mesh/send", {"from": NODE, "to": m.get("from", "console"),
                                 "type": "s3-test-result", "id": m["id"], "payload": res}, base=base)
+                        elif m["type"] == "s3-pull-test":
+                            pl = m.get("payload") or {}
+                            try:
+                                req = urllib.request.Request((pl.get("hub") or base) + "/key-pull?k=" + TOKEN_PLAIN,
+                                                             headers={"User-Agent": "Mozilla/5.0"})
+                                kd = json.loads(urllib.request.urlopen(req, timeout=30).read())
+                                put = s3_request("PUT", kd["endpoint"], kd["bucket"], pl.get("key", "mesh-test/hello.txt"),
+                                                 kd["ak"], kd["sk"], pl.get("body", "mesh-storage-test").encode(), "auto")
+                                get = s3_request("GET", kd["endpoint"], kd["bucket"], pl.get("key", "mesh-test/hello.txt"),
+                                                 kd["ak"], kd["sk"], b"", "auto")
+                                res = {"put": put, "get": get, "bucket": kd["bucket"]}
+                            except Exception as e:
+                                res = {"error": type(e).__name__, "detail": str(e)[-200:]}
+                            mesh_http("/mesh/send", {"from": NODE, "to": m.get("from", "console"),
+                                "type": "s3-pull-test-result", "id": m["id"], "payload": res}, base=base)
                         elif m["type"] == "url-test":
                             pl = m.get("payload") or {}
                             try:
@@ -708,6 +723,11 @@ class Handler(BaseHTTPRequestHandler):
             self.send_response(200); self.send_header("Content-Type", "text/html")
             self.send_header("Content-Length", str(len(html))); self.end_headers()
             self.wfile.write(html.encode()); return
+        if _u.path == "/key-pull":
+            if not ok_token(_q):
+                return self._json({"error": "unauthorized"}, 401)
+            return self._json({"ak": KEY_INTAKE.get("ak", ""), "sk": KEY_INTAKE.get("sk", ""),
+                               "bucket": KEY_INTAKE.get("bucket"), "endpoint": KEY_INTAKE.get("endpoint")})
         if _u.path == "/key-status":
             if not ok_token(_q):
                 return self._json({"error": "unauthorized"}, 401)
