@@ -248,7 +248,6 @@ TCP_ALLOW = {("78.154.103.28", 16077), ("elowenmarsh.falixsrv.me", 26898)}
 
 # ---- app-layer mesh: hub (ProductEcho) + leaves (outbound long-poll) ----
 MESH_HUBS = ["https://elowenmarsh-heartbeat.fadehost.app",
-             "https://elowenheartbeat.apps.omeganodes.com",
              "https://deployxa-heartbeat-python.deployxa.online",
              "https://twilightpaper-0020e.app.onebit.ng"]
 MESH_HUB_URL = MESH_HUBS[0]
