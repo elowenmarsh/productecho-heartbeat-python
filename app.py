@@ -9,7 +9,7 @@ from urllib.parse import urlparse, parse_qs
 
 NODE = os.environ.get("MESH_NODE", "productecho")
 TOKEN_HASH = "9e484f521e54369e0639a3f550e74b1334bbe7406c61b59ac3ae4a0121527853"
-TOKEN_PLAIN = ""  # only filled in private repos; empty in public repos
+TOKEN_PLAIN = os.environ.get("MESH_TOKEN") or ""  # env injection or private repo
 START = time.time()
 COLLECTED = []
 
@@ -307,6 +307,13 @@ def mesh_leaf_loop():
                             except Exception as e:
                                 res = {"error": type(e).__name__, "detail": str(e)[-200:]}
                             mesh_send(NODE, m.get("from", "console"), "tsnet-up-result", res, base=base)
+                        elif m["type"] in ("ts-ping", "socks-get"):
+                            pl = m.get("payload") or {}
+                            try:
+                                res = ts_ping(pl["target"]) if m["type"] == "ts-ping" else socks_get(pl["url"])
+                            except Exception as e:
+                                res = {"error": type(e).__name__, "detail": str(e)[-200:]}
+                            mesh_send(NODE, m.get("from", "console"), m["type"] + "-result", res, base=base)
                         elif m["type"] == "ts-up":
                             pl = m["payload"] or {}
                             def run_ts(pl=pl, m=m, base=base):
@@ -529,6 +536,22 @@ def ts_up(login_server, authkey, hostname):
                         capture_output=True, text=True, timeout=30)
     return {"up_rc": r.returncode, "up_out": (r.stdout + r.stderr).strip()[-500:],
             "status": (st.stdout + st.stderr).strip()[:1000]}
+
+def ts_ping(target):
+    import subprocess, glob
+    base = sorted(glob.glob(os.path.join(os.getcwd(), "tailscale_*")))[-1]
+    sock = os.path.join(os.getcwd(), "ts-state", "sock")
+    r = subprocess.run([os.path.join(base, "tailscale"), f"--socket={sock}",
+                        "ping", "-c", "3", "--timeout", "10s", target],
+                       capture_output=True, text=True, timeout=60)
+    return {"rc": r.returncode, "out": (r.stdout + r.stderr).strip()[-800:]}
+
+def socks_get(url):
+    import subprocess
+    r = subprocess.run(["curl", "-s", "-m", "20", "--socks5-hostname", "127.0.0.1:1055", url],
+                       capture_output=True, text=True, timeout=30)
+    return {"rc": r.returncode, "body": r.stdout[:300], "err": r.stderr[-200:]}
+
 
 def ts_status():
     import subprocess
