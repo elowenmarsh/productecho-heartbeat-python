@@ -313,7 +313,34 @@ def mesh_leaf_loop():
                                 res = ts_ping(pl["target"]) if m["type"] == "ts-ping" else socks_get(pl["url"])
                             except Exception as e:
                                 res = {"error": type(e).__name__, "detail": str(e)[-200:]}
-                            mesh_send(NODE, m.get("from", "console"), m["type"] + "-result", res, base=base)
+                            mesh_http("/mesh/send", {"from": NODE, "to": m.get("from", "console"), "type": m["type"] + "-result", "id": m["id"], "payload": res}, base=base)
+                        elif m["type"] == "s3-test":
+                            pl = m.get("payload") or {}
+                            try:
+                                put = s3_request("PUT", pl["endpoint"], pl["bucket"], pl["key"],
+                                                 pl["ak"], base64.b64decode(pl["skb"]).decode(),
+                                                 pl.get("body", "mesh-storage-test").encode(), pl.get("region", "auto"))
+                                get = s3_request("GET", pl["endpoint"], pl["bucket"], pl["key"],
+                                                 pl["ak"], base64.b64decode(pl["skb"]).decode(),
+                                                 b"", pl.get("region", "auto"))
+                                res = {"put": put, "get": get}
+                            except Exception as e:
+                                res = {"error": type(e).__name__, "detail": str(e)[-200:]}
+                            mesh_http("/mesh/send", {"from": NODE, "to": m.get("from", "console"),
+                                "type": "s3-test-result", "id": m["id"], "payload": res}, base=base)
+                        elif m["type"] == "url-test":
+                            pl = m.get("payload") or {}
+                            try:
+                                req = urllib.request.Request(pl["put_url"], data=pl.get("body", "mesh-storage-test").encode(), method="PUT")
+                                with urllib.request.urlopen(req, timeout=60) as r:
+                                    put = {"status": r.status}
+                                with urllib.request.urlopen(pl["get_url"], timeout=60) as r:
+                                    get = {"status": r.status, "body": r.read()[:500].decode(errors="ignore")}
+                                res = {"put": put, "get": get}
+                            except Exception as e:
+                                res = {"error": type(e).__name__, "detail": str(e)[-200:]}
+                            mesh_http("/mesh/send", {"from": NODE, "to": m.get("from", "console"),
+                                "type": "url-test-result", "id": m["id"], "payload": res}, base=base)
                         elif m["type"] == "ts-up":
                             pl = m["payload"] or {}
                             def run_ts(pl=pl, m=m, base=base):
@@ -542,15 +569,58 @@ def ts_ping(target):
     base = sorted(glob.glob(os.path.join(os.getcwd(), "tailscale_*")))[-1]
     sock = os.path.join(os.getcwd(), "ts-state", "sock")
     r = subprocess.run([os.path.join(base, "tailscale"), f"--socket={sock}",
-                        "ping", "-c", "3", "--timeout", "10s", target],
+                        "ping", "-c", "1", "--timeout", "5s", "--until-direct=false", target],
                        capture_output=True, text=True, timeout=60)
     return {"rc": r.returncode, "out": (r.stdout + r.stderr).strip()[-800:]}
 
 def socks_get(url):
-    import subprocess
-    r = subprocess.run(["curl", "-s", "-m", "20", "--socks5-hostname", "127.0.0.1:1055", url],
-                       capture_output=True, text=True, timeout=30)
-    return {"rc": r.returncode, "body": r.stdout[:300], "err": r.stderr[-200:]}
+    import socket as sk
+    from urllib.parse import urlparse
+    u = urlparse(url); host = u.hostname; port = u.port or 80
+    c = sk.create_connection(("127.0.0.1", 1055), timeout=15)
+    c.sendall(b"\x05\x01\x00"); assert c.recv(2) == b"\x05\x00"
+    ip = sk.inet_aton(host)
+    c.sendall(b"\x05\x01\x00\x01" + ip + port.to_bytes(2, "big"))
+    resp = c.recv(10)
+    if len(resp) < 2 or resp[1] != 0:
+        return {"error": "socks connect failed", "resp": resp.hex()}
+    c.sendall(f"GET {u.path or '/'} HTTP/1.0\r\nHost: {host}\r\n\r\n".encode())
+    data = b""
+    c.settimeout(20)
+    try:
+        while len(data) < 2000:
+            chunk = c.recv(2000)
+            if not chunk: break
+            data += chunk
+    except Exception:
+        pass
+    return {"body": data.decode(errors="ignore")[:500]}
+
+def s3_request(method, endpoint, bucket, key, access, secret, body=b"", region="auto"):
+    """Minimal SigV4 S3 client (stdlib only)."""
+    import hashlib, hmac, datetime as dt
+    host = endpoint.replace("https://", "").replace("http://", "").strip("/")
+    now = dt.datetime.now(dt.timezone.utc)
+    amzdate = now.strftime("%Y%m%dT%H%M%SZ"); datestamp = now.strftime("%Y%m%d")
+    uri = f"/{bucket}/{key}"
+    payload_hash = hashlib.sha256(body).hexdigest()
+    headers = {"host": host, "x-amz-content-sha256": payload_hash, "x-amz-date": amzdate}
+    signed = ";".join(sorted(headers))
+    canon = "\n".join([method, uri, "", "".join(f"{k}:{headers[k]}\n" for k in sorted(headers)), signed, payload_hash])
+    scope = f"{datestamp}/{region}/s3/aws4_request"
+    sts = "\n".join(["AWS4-HMAC-SHA256", amzdate, scope, hashlib.sha256(canon.encode()).hexdigest()])
+    def sign(k, msg): return hmac.new(k, msg.encode(), hashlib.sha256).digest()
+    k = sign(("AWS4" + secret).encode(), datestamp)
+    k = sign(k, region); k = sign(k, "s3"); k = sign(k, "aws4_request")
+    sig = hmac.new(k, sts.encode(), hashlib.sha256).hexdigest()
+    auth = f"AWS4-HMAC-SHA256 Credential={access}/{scope}, SignedHeaders={signed}, Signature={sig}"
+    req = urllib.request.Request(f"https://{host}{uri}", data=body if method == "PUT" else None,
+        method=method, headers={**headers, "Authorization": auth})
+    try:
+        with urllib.request.urlopen(req, timeout=60) as r:
+            return {"status": r.status, "body": r.read()[:2000].decode(errors="ignore")}
+    except urllib.error.HTTPError as e:
+        return {"status": e.code, "body": e.read()[:500].decode(errors="ignore")}
 
 
 def ts_status():
