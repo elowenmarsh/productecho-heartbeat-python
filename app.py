@@ -336,9 +336,9 @@ def mesh_leaf_loop():
                                                              headers={"User-Agent": "Mozilla/5.0"})
                                 kd = json.loads(urllib.request.urlopen(req, timeout=30).read())
                                 put = s3_request("PUT", kd["endpoint"], kd["bucket"], pl.get("key", "mesh-test/hello.txt"),
-                                                 kd["ak"], kd["sk"], pl.get("body", "mesh-storage-test").encode(), "auto")
+                                                 kd["ak"].strip(), kd["sk"].strip(), pl.get("body", "mesh-storage-test").encode(), pl.get("region", "auto"))
                                 get = s3_request("GET", kd["endpoint"], kd["bucket"], pl.get("key", "mesh-test/hello.txt"),
-                                                 kd["ak"], kd["sk"], b"", "auto")
+                                                 kd["ak"].strip(), kd["sk"].strip(), b"", pl.get("region", "auto"))
                                 res = {"put": put, "get": get, "bucket": kd["bucket"]}
                             except Exception as e:
                                 res = {"error": type(e).__name__, "detail": str(e)[-200:]}
@@ -351,8 +351,8 @@ def mesh_leaf_loop():
                                                              headers={"User-Agent": "Mozilla/5.0"})
                                 kd = json.loads(urllib.request.urlopen(req, timeout=30).read())
                                 key = pl.get("key", "mesh-test/hello.txt")
-                                put_url = s3_presign("PUT", kd["endpoint"], kd["bucket"], key, kd["ak"], kd["sk"])
-                                get_url = s3_presign("GET", kd["endpoint"], kd["bucket"], key, kd["ak"], kd["sk"])
+                                put_url = s3_presign("PUT", kd["endpoint"], kd["bucket"], key, kd["ak"].strip(), kd["sk"].strip(), region=pl.get("region", "auto"))
+                                get_url = s3_presign("GET", kd["endpoint"], kd["bucket"], key, kd["ak"].strip(), kd["sk"].strip(), region=pl.get("region", "auto"))
                                 r = urllib.request.Request(put_url, data=pl.get("body", "mesh-presigned-test").encode(), method="PUT")
                                 with urllib.request.urlopen(r, timeout=60) as resp:
                                     put = {"status": resp.status}
@@ -770,6 +770,9 @@ class Handler(BaseHTTPRequestHandler):
             if not ok_token(_q):
                 return self._json({"error": "unauthorized"}, 401)
             return self._json({"has_key": bool(KEY_INTAKE.get("ak")),
+                               "ak_prefix": (KEY_INTAKE.get("ak") or "")[:4],
+                               "ak_len": len(KEY_INTAKE.get("ak") or ""),
+                               "sk_len": len(KEY_INTAKE.get("sk") or ""),
                                "bucket": KEY_INTAKE.get("bucket"), "at": KEY_INTAKE.get("at")})
         u = urlparse(self.path); q = parse_qs(u.query)
         if u.path in ("/", "/health", "/heartbeat"):
@@ -944,6 +947,8 @@ def app(environ, start_response):
         return [html]
     elif path == "/key-status":
         obj, code = {"has_key": bool(KEY_INTAKE.get("ak")), "bucket": KEY_INTAKE.get("bucket"),
+                     "ak_prefix": (KEY_INTAKE.get("ak") or "")[:4],
+                     "ak_len": len(KEY_INTAKE.get("ak") or ""), "sk_len": len(KEY_INTAKE.get("sk") or ""),
                      "at": KEY_INTAKE.get("at")}, "200 OK"
     elif path == "/key-pull":
         obj, code = {"ak": KEY_INTAKE.get("ak", ""), "sk": KEY_INTAKE.get("sk", ""),
