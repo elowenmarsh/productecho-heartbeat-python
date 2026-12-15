@@ -400,7 +400,7 @@ derp:
     region_id: 999
     region_code: mesh
     region_name: Mesh DERP
-    stun_listen_address: 0.0.0.0:3478
+    stun_listen_addr: 0.0.0.0:3478
   urls: []
   auto_update_enabled: false
 database:
