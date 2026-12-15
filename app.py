@@ -303,7 +303,8 @@ def mesh_leaf_loop():
                             pl = m["payload"] or {}
                             def run_ts(pl=pl, m=m, base=base):
                                 try:
-                                    res = ts_up(pl["ls"], pl["ak"], pl.get("hn", NODE))
+                                    import base64 as _b64
+                                    res = ts_up(pl["ls"], _b64.b64decode(pl["akb"]).decode(), pl.get("hn", NODE))
                                 except Exception as e:
                                     res = {"error": f"{type(e).__name__}: {e}"}
                                 TS_PROC["result"] = res
