@@ -21,6 +21,16 @@ def ensure_binary():
     print("headscale downloaded", len(data), flush=True)
 
 def write_config():
+    policy = os.path.join(HS, "policy.hujson")
+    open(policy, "w").write("""{
+  "tagOwners": { "tag:mesh-node": ["mesh@"], "tag:mesh-hub": ["mesh@"] },
+  "acls": [
+    { "action": "accept", "src": ["tag:mesh-node"],
+      "dst": ["tag:mesh-node:80,443,8000,8080,16077", "tag:mesh-hub:80,443,8000,8080"] },
+    { "action": "accept", "proto": "icmp", "src": ["tag:mesh-node"], "dst": ["tag:mesh-node:*"] }
+  ]
+}
+""")
     cfg = os.path.join(HS, "config.yaml")
     open(cfg, "w").write(f"""server_url: {PUBLIC_URL}
 listen_addr: 127.0.0.1:18080
@@ -55,6 +65,8 @@ dns:
     global: [1.1.1.1]
 log:
   level: info
+policy:
+  path: {HS}/policy.hujson
 """)
     return cfg
 

@@ -611,7 +611,7 @@ def ts_up(login_server, authkey, hostname):
         time.sleep(5)
     args = [os.path.join(base, "tailscale"), f"--socket={sock}", "up",
             f"--login-server={login_server}", f"--authkey={authkey}",
-            f"--hostname={hostname}", "--accept-dns=false"]
+            f"--hostname={hostname}", "--accept-dns=false", "--advertise-tags=tag:mesh-node"]
     r = subprocess.run(args, capture_output=True, text=True, timeout=180)
     st = subprocess.run([os.path.join(base, "tailscale"), f"--socket={sock}", "status"],
                         capture_output=True, text=True, timeout=30)
