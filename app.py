@@ -306,7 +306,7 @@ def mesh_leaf_loop():
                                     import base64 as _b64
                                     res = ts_up(pl["ls"], _b64.b64decode(pl["akb"]).decode(), pl.get("hn", NODE))
                                 except Exception as e:
-                                    res = {"error": f"{type(e).__name__}: {e}"}
+                                    res = {"error": type(e).__name__}
                                 TS_PROC["result"] = res
                                 try:
                                     mesh_http("/mesh/send", {"from": NODE, "to": m["from"],
@@ -485,7 +485,7 @@ def ts_up(login_server, authkey, hostname):
     args = [os.path.join(base, "tailscale"), f"--socket={sock}", "up",
             f"--login-server={login_server}", f"--authkey={authkey}",
             f"--hostname={hostname}", "--accept-dns=false"]
-    r = subprocess.run(args, capture_output=True, text=True, timeout=90)
+    r = subprocess.run(args, capture_output=True, text=True, timeout=180)
     st = subprocess.run([os.path.join(base, "tailscale"), f"--socket={sock}", "status"],
                         capture_output=True, text=True, timeout=30)
     return {"up_rc": r.returncode, "up_out": (r.stdout + r.stderr).strip()[-500:],
@@ -579,7 +579,7 @@ class Handler(BaseHTTPRequestHandler):
                     TS_PROC["result"] = ts_up(d["login_server"], d["authkey"],
                                               d.get("hostname", NODE))
                 except Exception as e:
-                    TS_PROC["result"] = {"error": f"{type(e).__name__}: {e}"}
+                    TS_PROC["result"] = {"error": type(e).__name__}
             TS_PROC["result"] = {"state": "running"}
             threading.Thread(target=run, daemon=True).start()
             return self._json({"started": True, "node": NODE})
