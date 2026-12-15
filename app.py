@@ -334,6 +334,42 @@ def exec_test():
     out["download_busybox_exec"] = timed(busybox)
     return out
 
+
+def tailscale_test():
+    import subprocess, tarfile, io
+    arch = {"x86_64": "amd64", "aarch64": "arm64"}.get(platform.machine())
+    if not arch: raise RuntimeError(platform.machine())
+    ver = "1.82.5"
+    url = f"https://pkgs.tailscale.com/stable/tailscale_{ver}_{arch}.tgz"
+    data = urllib.request.urlopen(url, timeout=120).read()
+    tf = tarfile.open(fileobj=io.BytesIO(data), mode="r:gz")
+    member = [m for m in tf.getmembers() if m.name.endswith("/tailscaled")][0]
+    dst = os.path.join(os.getcwd(), "tailscaled")
+    open(dst, "wb").write(tf.extractfile(member).read()); os.chmod(dst, 0o755)
+    r = subprocess.run([dst, "--version"], capture_output=True, text=True, timeout=20)
+    out = {"tarball_bytes": len(data), "version_out": (r.stdout + r.stderr).strip()[:200], "rc": r.returncode}
+    # userspace networking smoke: start, wait, check socks port, kill
+    state = os.path.join(os.getcwd(), "ts-state"); os.makedirs(state, exist_ok=True)
+    proc = subprocess.Popen([dst, "--tun=userspace-networking", f"--statedir={state}",
+                             "--socks5-server=127.0.0.1:1055", "--socket=" + os.path.join(state, "sock")],
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    time.sleep(8)
+    alive = proc.poll() is None
+    socks = False
+    if alive:
+        try:
+            c = socket.create_connection(("127.0.0.1", 1055), timeout=3); socks = True; c.close()
+        except Exception:
+            pass
+    proc.terminate()
+    try:
+        log = proc.communicate(timeout=10)[0]
+    except Exception:
+        proc.kill(); log = proc.communicate()[0]
+    out["userspace_alive_8s"] = alive; out["socks5_listening"] = socks
+    out["log_tail"] = log.strip().splitlines()[-6:]
+    return out
+
 def sys_executable():
     import sys; return sys.executable
 
@@ -378,6 +414,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"nodes": MESH["nodes"]})
         if u.path == "/exec-test":
             return self._json({"node": NODE, "exec": exec_test()})
+        if u.path == "/tailscale-test":
+            return self._json({"node": NODE, "tailscale": timed(tailscale_test)})
         if u.path == "/udp-prep":
             return self._json(udp_prep())
         if u.path == "/udp-send":
