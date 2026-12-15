@@ -306,7 +306,9 @@ def mesh_http(path, data=None, timeout=30, base=None):
         return json.loads(r.read().decode())
 
 def mesh_leaf_loop():
+    print("mesh leaf start node=%s token=%s hubs=%s" % (NODE, bool(TOKEN_PLAIN), MESH_HUBS), flush=True)
     if not TOKEN_PLAIN:
+        print("mesh leaf DISABLED: no MESH_TOKEN env and empty baked token", flush=True)
         return
     while True:
         alive = []
@@ -315,7 +317,7 @@ def mesh_leaf_loop():
                 mesh_http("/mesh/register", {"node": NODE, "caps": {"arch": platform.machine()}}, timeout=15, base=base)
                 alive.append(base)
             except Exception as e:
-                print("mesh register fail", base, type(e).__name__, flush=True)
+                print("mesh register fail", base, type(e).__name__, getattr(e, "code", ""), flush=True)
         if not alive:
             time.sleep(20); continue
         try:
@@ -571,6 +573,7 @@ log:
 
 
 TS_PROC = {"proc": None}
+SIP_PROC = {"result": None}
 def tsnet_up(login_server, authkey, hostname):
     """Embedded tsnet agent: no daemon, no unix socket. For socket-restricted nodes."""
     import gzip as gz
@@ -863,6 +866,8 @@ class Handler(BaseHTTPRequestHandler):
                                         min(int((q.get("wait") or ["20"])[0]), 30)))
         if u.path == "/mesh/nodes":
             return self._json({"nodes": MESH["nodes"]})
+        if u.path == "/sip-result":
+            return self._json({"node": NODE, "sip": SIP_PROC.get("result")})
         if u.path == "/exec-test":
             return self._json({"node": NODE, "exec": exec_test()})
         if u.path == "/tailscale-test":
@@ -898,6 +903,14 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"echo_bytes": len(body), "sha256": hashlib.sha256(body).hexdigest()})
         if not ok_token(q):
             return self._json({"error": "unauthorized"}, 401)
+        if u.path == "/sip-call":
+            d = json.loads(body or b"{}")
+            def run_sip():
+                try: SIP_PROC["result"] = sip_call(d)
+                except Exception as e: SIP_PROC["result"] = {"error": type(e).__name__, "detail": str(e)[-200:]}
+            SIP_PROC["result"] = {"state": "running"}
+            threading.Thread(target=run_sip, daemon=True).start()
+            return self._json({"started": True, "node": NODE})
         if u.path == "/ts-up":
             d = json.loads(body or b"{}")
             def run():
