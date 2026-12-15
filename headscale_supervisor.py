@@ -97,7 +97,11 @@ def admin_reply(path, q):
 
 def handle_client(conn):
     try:
-        buf = b""
+        buf = conn.recv(4096)
+        if buf.startswith(b"PRI "):
+            conn.sendall(b"HTTP/1.1 505 HTTP Version Not Supported\r\n"
+                         b"Connection: close\r\nContent-Length: 0\r\n\r\n")
+            return
         while b"\r\n\r\n" not in buf and len(buf) < 65536:
             chunk = conn.recv(4096)
             if not chunk:
