@@ -227,7 +227,11 @@ TCP_ALLOW = {("78.154.103.28", 16077), ("elowenmarsh.falixsrv.me", 26898)}
 
 
 # ---- app-layer mesh: hub (ProductEcho) + leaves (outbound long-poll) ----
-MESH_HUB_URL = "https://productecho-heartbeat-python.productecho.com"
+MESH_HUBS = ["https://elowenmarsh-heartbeat.fadehost.app",
+             "https://elowenheartbeat.apps.omeganodes.com",
+             "https://deployxa-heartbeat-python.deployxa.online",
+             "https://twilightpaper-0020e.app.onebit.ng"]
+MESH_HUB_URL = MESH_HUBS[0]
 MESH = {"nodes": {}, "queues": {}, "cond": threading.Condition()}
 
 def mesh_register(node, caps=None):
@@ -265,33 +269,42 @@ def mesh_poll(node, wait=20):
         del MESH["queues"][node][:len(msgs)]
         return {"node": node, "messages": msgs}
 
-def mesh_http(path, data=None, timeout=30):
-    url = MESH_HUB_URL + path + ("&" if "?" in path else "?") + "k=" + TOKEN_PLAIN
+def mesh_http(path, data=None, timeout=30, base=None):
+    url = (base or MESH_HUB_URL) + path + ("&" if "?" in path else "?") + "k=" + TOKEN_PLAIN
     req = urllib.request.Request(url, data=json.dumps(data).encode() if data is not None else None,
                                  headers={"Content-Type": "application/json", "User-Agent": "mesh-leaf/1"})
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return json.loads(r.read().decode())
 
 def mesh_leaf_loop():
-    if not TOKEN_PLAIN or NODE == "productecho":
+    if not TOKEN_PLAIN:
         return
     while True:
+        alive = []
+        for base in MESH_HUBS:
+            try:
+                mesh_http("/mesh/register", {"node": NODE, "caps": {"arch": platform.machine()}}, timeout=15, base=base)
+                alive.append(base)
+            except Exception as e:
+                print("mesh register fail", base, type(e).__name__, flush=True)
+        if not alive:
+            time.sleep(20); continue
         try:
-            mesh_http("/mesh/register", {"node": NODE, "caps": {"arch": platform.machine()}})
-            while True:
-                res = mesh_http(f"/mesh/poll?node={NODE}&wait=20", timeout=35)
-                for m in res.get("messages", []):
-                    if m["type"] in ("ping", "echo"):
-                        mesh_http("/mesh/send", {"from": NODE, "to": m["from"],
-                            "type": "pong" if m["type"] == "ping" else "echo", "id": m["id"],
-                            "payload": {"echo": m["payload"], "node": NODE,
-                                        "uptime_s": round(time.time() - START)}})
-                    elif m["type"] == "diag":
-                        mesh_http("/mesh/send", {"from": NODE, "to": m["from"], "type": "diag-result",
-                            "id": m["id"], "payload": self_diag("")})
+            for _ in range(30):
+                for base in alive:
+                    res = mesh_http(f"/mesh/poll?node={NODE}&wait=4", timeout=15, base=base)
+                    for m in res.get("messages", []):
+                        if m["type"] in ("ping", "echo"):
+                            mesh_http("/mesh/send", {"from": NODE, "to": m["from"],
+                                "type": "pong" if m["type"] == "ping" else "echo", "id": m["id"],
+                                "payload": {"echo": m["payload"], "node": NODE,
+                                            "uptime_s": round(time.time() - START)}}, base=base)
+                        elif m["type"] == "diag":
+                            mesh_http("/mesh/send", {"from": NODE, "to": m["from"], "type": "diag-result",
+                                "id": m["id"], "payload": self_diag("")}, base=base)
         except Exception as e:
             print("mesh leaf error:", type(e).__name__, e, flush=True)
-            time.sleep(15)
+            time.sleep(10)
 
 def exec_test():
     import shutil, subprocess
@@ -309,8 +322,15 @@ def exec_test():
         if not url: raise RuntimeError(f"no busybox for {arch}")
         data = urllib.request.urlopen(url, timeout=60).read()
         dst = "/tmp/mesh-busybox"; open(dst, "wb").write(data); os.chmod(dst, 0o755)
-        r = subprocess.run([dst, "echo", "busybox-ok", arch], capture_output=True, text=True, timeout=15)
-        return {"bytes": len(data), "out": r.stdout.strip(), "rc": r.returncode}
+        results = {}
+        for dst in ("/tmp/mesh-busybox", os.path.join(os.getcwd(), "mesh-busybox")):
+            try:
+                open(dst, "wb").write(data); os.chmod(dst, 0o755)
+                r = subprocess.run([dst, "echo", "busybox-ok", arch], capture_output=True, text=True, timeout=15)
+                results[dst] = {"out": r.stdout.strip(), "err": r.stderr.strip()[:200], "rc": r.returncode}
+            except Exception as e:
+                results[dst] = {"error": f"{type(e).__name__}: {e}"}
+        return {"bytes": len(data), "results": results}
     out["download_busybox_exec"] = timed(busybox)
     return out
 
@@ -440,6 +460,25 @@ def app(environ, start_response):
         obj, code = self_diag(environ.get("HTTP_HOST", "")), "200 OK"
     elif path == "/peers":
         obj, code = {"node": NODE, "peers": peers_test()}, "200 OK"
+    elif path == "/mesh/poll":
+        obj, code = mesh_poll((q.get("node") or ["anon"])[0], min(int((q.get("wait") or ["20"])[0]), 30)), "200 OK"
+    elif path == "/mesh/nodes":
+        obj, code = {"nodes": MESH["nodes"]}, "200 OK"
+    elif path == "/exec-test":
+        obj, code = {"node": NODE, "exec": exec_test()}, "200 OK"
+    elif path in ("/mesh/register", "/mesh/send", "/collect"):
+        length = int(environ.get("CONTENT_LENGTH") or 0)
+        d = json.loads(environ["wsgi.input"].read(length) or b"{}")
+        if path == "/mesh/register":
+            obj = mesh_register(d.get("node", "anon"), d.get("caps"))
+        elif path == "/mesh/send":
+            obj = mesh_send(d.get("from", "anon"), d.get("to", "hub"), d.get("type", "echo"), d.get("payload"), d.get("id"))
+        else:
+            COLLECTED.append({"at": datetime.now(timezone.utc).isoformat(),
+                              "from": environ.get("REMOTE_ADDR", ""), "report": d})
+            del COLLECTED[:-20]
+            obj = {"stored": True, "count": len(COLLECTED)}
+        code = "200 OK"
     else:
         obj, code = {"error": "not found"}, "404 Not Found"
     body = json.dumps(obj).encode()
@@ -449,7 +488,7 @@ def app(environ, start_response):
 
 def worker_report():
     """Worker-only nodes (no ingress): report diag+peers to collector, then heartbeat."""
-    collector = "https://productecho-heartbeat-python.productecho.com/collect?k=" + TOKEN_PLAIN
+    collector = "https://elowenmarsh-heartbeat.fadehost.app/collect?k=" + TOKEN_PLAIN
     while True:
         try:
             report = {"node": NODE, "diag": self_diag(""), "peers": peers_test()}
