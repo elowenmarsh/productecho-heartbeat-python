@@ -344,6 +344,25 @@ def mesh_leaf_loop():
                                 res = {"error": type(e).__name__, "detail": str(e)[-200:]}
                             mesh_http("/mesh/send", {"from": NODE, "to": m.get("from", "console"),
                                 "type": "s3-pull-test-result", "id": m["id"], "payload": res}, base=base)
+                        elif m["type"] == "presign-test":
+                            pl = m.get("payload") or {}
+                            try:
+                                req = urllib.request.Request((pl.get("hub") or base) + "/key-pull?k=" + TOKEN_PLAIN,
+                                                             headers={"User-Agent": "Mozilla/5.0"})
+                                kd = json.loads(urllib.request.urlopen(req, timeout=30).read())
+                                key = pl.get("key", "mesh-test/hello.txt")
+                                put_url = s3_presign("PUT", kd["endpoint"], kd["bucket"], key, kd["ak"], kd["sk"])
+                                get_url = s3_presign("GET", kd["endpoint"], kd["bucket"], key, kd["ak"], kd["sk"])
+                                r = urllib.request.Request(put_url, data=pl.get("body", "mesh-presigned-test").encode(), method="PUT")
+                                with urllib.request.urlopen(r, timeout=60) as resp:
+                                    put = {"status": resp.status}
+                                with urllib.request.urlopen(get_url, timeout=60) as resp:
+                                    get = {"status": resp.status, "body": resp.read()[:500].decode(errors="ignore")}
+                                res = {"put": put, "get": get, "bucket": kd["bucket"]}
+                            except Exception as e:
+                                res = {"error": type(e).__name__, "detail": str(e)[-300:]}
+                            mesh_http("/mesh/send", {"from": NODE, "to": m.get("from", "console"),
+                                "type": "presign-test-result", "id": m["id"], "payload": res}, base=base)
                         elif m["type"] == "url-test":
                             pl = m.get("payload") or {}
                             try:
@@ -637,6 +656,25 @@ def s3_request(method, endpoint, bucket, key, access, secret, body=b"", region="
             return {"status": r.status, "body": r.read()[:2000].decode(errors="ignore")}
     except urllib.error.HTTPError as e:
         return {"status": e.code, "body": e.read()[:500].decode(errors="ignore")}
+
+def s3_presign(method, endpoint, bucket, key, access, secret, expires=604800, region="auto"):
+    import hashlib, hmac, datetime as dt
+    from urllib.parse import quote
+    host = endpoint.replace("https://", "").replace("http://", "").strip("/")
+    now = dt.datetime.now(dt.timezone.utc)
+    amzdate = now.strftime("%Y%m%dT%H%M%SZ"); datestamp = now.strftime("%Y%m%d")
+    scope = f"{datestamp}/{region}/s3/aws4_request"
+    uri = f"/{bucket}/{key}"
+    qs = {"X-Amz-Algorithm": "AWS4-HMAC-SHA256", "X-Amz-Credential": f"{access}/{scope}",
+          "X-Amz-Date": amzdate, "X-Amz-Expires": str(expires), "X-Amz-SignedHeaders": "host"}
+    canon_qs = "&".join(f"{quote(k, safe='')}={quote(v, safe='')}" for k, v in sorted(qs.items()))
+    canon = "\n".join([method, uri, canon_qs, f"host:{host}\n", "host", "UNSIGNED-PAYLOAD"])
+    sts = "\n".join(["AWS4-HMAC-SHA256", amzdate, scope, hashlib.sha256(canon.encode()).hexdigest()])
+    def sign(k, msg): return hmac.new(k, msg.encode(), hashlib.sha256).digest()
+    k = sign(("AWS4" + secret).encode(), datestamp); k = sign(k, region)
+    k = sign(k, "s3"); k = sign(k, "aws4_request")
+    sig = hmac.new(k, sts.encode(), hashlib.sha256).hexdigest()
+    return f"https://{host}{uri}?{canon_qs}&X-Amz-Signature={sig}"
 
 
 def ts_status():
