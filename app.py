@@ -536,7 +536,8 @@ def ffmpeg_test():
 
 def transcode_mp4(data):
     import subprocess
-    ffmpeg_test()  # ensure binary
+    if not os.path.exists(os.path.join(os.getcwd(), "ffmpeg")):
+        ffmpeg_test()
     src = os.path.join(os.getcwd(), "in.mp4"); dst = os.path.join(os.getcwd(), "out.mp4")
     open(src, "wb").write(data)
     t0 = time.time()
@@ -632,7 +633,10 @@ class Handler(BaseHTTPRequestHandler):
             threading.Thread(target=run, daemon=True).start()
             return self._json({"started": True, "node": NODE})
         if u.path == "/transcode":
-            out, sec = transcode_mp4(body)
+            try:
+                out, sec = transcode_mp4(body)
+            except Exception as e:
+                return self._json({"error": type(e).__name__, "detail": str(e)[-300:]}, 500)
             self.send_response(200)
             self.send_header("Content-Type", "video/mp4")
             self.send_header("X-Transcode-Sec", str(sec))
