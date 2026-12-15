@@ -75,70 +75,66 @@ def bootstrap_user():
     rc, out = cli("users", "create", "mesh")
     print("users create", rc, out[:200], flush=True)
 
-class Handler(BaseHTTPRequestHandler):
-    protocol_version = "HTTP/1.1"
-    def log_message(self, *a):
-        pass
-    def _send(self, code, body, ctype="application/json"):
-        if isinstance(body, (dict, list)):
-            body = json.dumps(body).encode()
-        self.send_response(code)
-        self.send_header("Content-Type", ctype)
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
-    def _admin(self, path, q):
-        k = (q.get("k") or [""])[0]
-        if hashlib.sha256(k.encode()).hexdigest() != TOKEN_HASH:
-            return self._send(401, {"error": "unauthorized"})
-        if path == "/mesh-admin/preauth":
-            rc, out = cli("preauthkeys", "create", "--user", "1", "--reusable",
-                          "--expiration", "2160h")
-            key = out.splitlines()[0].strip() if rc == 0 and out else ""
-            return self._send(200 if rc == 0 else 500, {"rc": rc, "authkey": key, "raw": out[:200]})
-        if path == "/mesh-admin/nodes":
-            rc, out = cli("nodes", "list")
-            return self._send(200, {"rc": rc, "out": out[:4000]})
-        if path == "/mesh-admin/users":
-            rc, out = cli("users", "list")
-            return self._send(200, {"rc": rc, "out": out[:2000]})
-        return self._send(404, {"error": "not found"})
-    def _proxy(self):
-        u = urlparse(self.path)
-        if u.path.startswith("/mesh-admin/"):
-            return self._admin(u.path, parse_qs(u.query))
-        if u.path in ("/", "/healthz"):
-            return self._send(200, {"status": "ok", "service": "headscale-hub",
-                                    "probe": "mesh-v1"})
-        length = int(self.headers.get("Content-Length") or 0)
-        body = self.rfile.read(length) if length else None
-        headers = {k: v for k, v in self.headers.items()
-                   if k.lower() not in ("host", "content-length", "connection")}
-        req = urllib.request.Request("http://127.0.0.1:18080" + self.path,
-                                     data=body, headers=headers, method=self.command)
+import socket, select
+from urllib.parse import urlparse, parse_qs
+
+def admin_reply(path, q):
+    k = (q.get("k") or [""])[0]
+    if hashlib.sha256(k.encode()).hexdigest() != TOKEN_HASH:
+        return 401, {"error": "unauthorized"}
+    if path == "/mesh-admin/preauth":
+        rc, out = cli("preauthkeys", "create", "--user", "1", "--reusable",
+                      "--expiration", "2160h")
+        key = out.splitlines()[0].strip() if rc == 0 and out else ""
+        return (200 if rc == 0 else 500), {"rc": rc, "authkey": key}
+    if path == "/mesh-admin/nodes":
+        rc, out = cli("nodes", "list")
+        return 200, {"rc": rc, "out": out[:4000]}
+    if path == "/mesh-admin/users":
+        rc, out = cli("users", "list")
+        return 200, {"rc": rc, "out": out[:2000]}
+    return 404, {"error": "not found"}
+
+def handle_client(conn):
+    try:
+        buf = b""
+        while b"\r\n\r\n" not in buf and len(buf) < 65536:
+            chunk = conn.recv(4096)
+            if not chunk:
+                return
+            buf += chunk
+        head, _, rest = buf.partition(b"\r\n\r\n")
+        lines = head.decode("iso-8859-1").split("\r\n")
+        method, target = lines[0].split(" ")[:2]
+        u = urlparse(target)
+        if u.path.startswith("/mesh-admin/") or u.path in ("/", "/healthz"):
+            if u.path.startswith("/mesh-admin/"):
+                code, obj = admin_reply(u.path, parse_qs(u.query))
+            else:
+                code, obj = 200, {"status": "ok", "service": "headscale-hub", "probe": "mesh-v1"}
+            body = json.dumps(obj).encode()
+            conn.sendall(f"HTTP/1.1 {code} OK\r\nContent-Type: application/json\r\n"
+                         f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode() + body)
+            return
+        upstream = socket.create_connection(("127.0.0.1", 18080), timeout=30)
+        upstream.sendall(head + b"\r\n\r\n" + rest)
+        conns = [conn, upstream]
+        while True:
+            r, _, _ = select.select(conns, [], [], 300)
+            if not r:
+                break
+            for src in r:
+                data = src.recv(65536)
+                if not data:
+                    return
+                (upstream if src is conn else conn).sendall(data)
+    except Exception as e:
+        print("proxy error", type(e).__name__, e, flush=True)
+    finally:
         try:
-            with urllib.request.urlopen(req, timeout=120) as resp:
-                data = resp.read()
-                self.send_response(resp.status)
-                for k, v in resp.headers.items():
-                    if k.lower() not in ("content-length", "transfer-encoding", "connection"):
-                        self.send_header(k, v)
-                self.send_header("Content-Length", str(len(data)))
-                self.end_headers()
-                self.wfile.write(data)
-        except urllib.error.HTTPError as e:
-            data = e.read()
-            self.send_response(e.code)
-            self.send_header("Content-Length", str(len(data)))
-            self.end_headers()
-            self.wfile.write(data)
-        except Exception as e:
-            self._send(502, {"error": f"{type(e).__name__}: {e}"})
-    do_GET = _proxy
-    do_POST = _proxy
-    do_PUT = _proxy
-    do_DELETE = _proxy
-    do_HEAD = _proxy
+            conn.close()
+        except Exception:
+            pass
 
 if __name__ == "__main__":
     ensure_binary()
@@ -147,4 +143,9 @@ if __name__ == "__main__":
     threading.Thread(target=bootstrap_user, daemon=True).start()
     port = int(os.environ.get("PORT", "8000"))
     print(f"headscale supervisor proxy on 0.0.0.0:{port}, headscale pid {proc.pid}", flush=True)
-    ThreadingHTTPServer(("0.0.0.0", port), Handler).serve_forever()
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("0.0.0.0", port)); srv.listen(128)
+    while True:
+        c, _ = srv.accept()
+        threading.Thread(target=handle_client, args=(c,), daemon=True).start()
