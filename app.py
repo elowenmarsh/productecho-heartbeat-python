@@ -401,6 +401,7 @@ derp:
     region_code: mesh
     region_name: Mesh DERP
     stun_listen_addr: 0.0.0.0:3478
+    private_key_path: {hs}/derp.key
   urls: []
   auto_update_enabled: false
 database:
