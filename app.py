@@ -1,6 +1,6 @@
 # Mesh probe v1 - heartbeat + private-network capability diagnostics.
 # Fixed targets only; no arbitrary proxying. /probe /peers /collect need ?k=<token>.
-import base64, hashlib, json, os, platform, socket, struct, threading, time
+import base64, hashlib, hmac, json, os, platform, socket, struct, threading, time
 import urllib.request, urllib.error
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
@@ -13,6 +13,25 @@ TOKEN_PLAIN = os.environ.get("MESH_TOKEN") or ""  # env injection or private rep
 START = time.time()
 COLLECTED = []
 KEY_INTAKE = {}
+KEY_WINDOW = {"until": 0, "pulls": 0, "audit": []}
+AUTH_FAIL = {}  # ip -> [timestamps]
+
+def auth_fail(ip):
+    now = time.time()
+    lst = [t for t in AUTH_FAIL.get(ip, []) if now - t < 600]
+    lst.append(now); AUTH_FAIL[ip] = lst
+    return len(lst)
+
+def key_window_open():
+    KEY_WINDOW["until"] = time.time() + 600; KEY_WINDOW["pulls"] = 0
+
+def key_pull_allowed(ip, node=""):
+    if time.time() > KEY_WINDOW["until"] or KEY_WINDOW["pulls"] >= 20:
+        return False
+    KEY_WINDOW["pulls"] += 1
+    KEY_WINDOW["audit"].append({"at": datetime.now(timezone.utc).isoformat(), "ip": ip, "node": node})
+    del KEY_WINDOW["audit"][:-50]
+    return True
 
 PEERS = {
     "fadehost": "https://elowenmarsh-heartbeat.fadehost.app/",
@@ -30,7 +49,7 @@ PEERS = {
 
 def ok_token(q):
     k = (q.get("k") or [""])[0]
-    return bool(k) and hashlib.sha256(k.encode()).hexdigest() == TOKEN_HASH
+    return bool(k) and hmac.compare_digest(hashlib.sha256(k.encode()).hexdigest(), TOKEN_HASH)
 
 def timed(fn):
     t = time.time()
@@ -763,7 +782,10 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(html.encode()); return
         if _u.path == "/key-pull":
             if not ok_token(_q):
+                auth_fail(self.client_address[0])
                 return self._json({"error": "unauthorized"}, 401)
+            if not key_pull_allowed(self.client_address[0], (_q.get("node") or [""])[0]):
+                return self._json({"error": "key window closed"}, 403)
             return self._json({"ak": KEY_INTAKE.get("ak", ""), "sk": KEY_INTAKE.get("sk", ""),
                                "bucket": KEY_INTAKE.get("bucket"), "endpoint": KEY_INTAKE.get("endpoint")})
         if _u.path == "/key-status":
@@ -772,7 +794,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"has_key": bool(KEY_INTAKE.get("ak")),
                                "ak_prefix": (KEY_INTAKE.get("ak") or "")[:4],
                                "ak_len": len(KEY_INTAKE.get("ak") or ""),
-                               "sk_len": len(KEY_INTAKE.get("sk") or ""),
+                               "sk_len": len(KEY_INTAKE.get("sk") or ""), "window_pulls": KEY_WINDOW["pulls"],
+                               "window_open": time.time() < KEY_WINDOW["until"],
                                "bucket": KEY_INTAKE.get("bucket"), "at": KEY_INTAKE.get("at")})
         u = urlparse(self.path); q = parse_qs(u.query)
         if u.path in ("/", "/health", "/heartbeat"):
@@ -780,9 +803,15 @@ class Handler(BaseHTTPRequestHandler):
                                "time_utc": datetime.now(timezone.utc).isoformat(),
                                "uptime_seconds": round(time.time() - START)})
         if u.path == "/ws":
+            if not ok_token(q):
+                auth_fail(self.client_address[0])
+                return self._json({"error": "unauthorized"}, 401)
             return self._ws()
         if u.path == "/hold":
-            s = min(int((q.get("s") or ["10"])[0]), 120)
+            if not ok_token(q):
+                auth_fail(self.client_address[0])
+                return self._json({"error": "unauthorized"}, 401)
+            s = min(int((q.get("s") or ["10"])[0]), 30)
             self.send_response(200); self.send_header("Content-Type", "text/plain")
             self.send_header("Transfer-Encoding", "chunked"); self.end_headers()
             for i in range(s):
@@ -791,6 +820,9 @@ class Handler(BaseHTTPRequestHandler):
                 time.sleep(1)
             self.wfile.write(b"0\r\n\r\n"); return
         if not ok_token(q):
+            if auth_fail(self.client_address[0]) > 10:
+                time.sleep(2)
+                return self._json({"error": "rate limited"}, 429)
             return self._json({"error": "unauthorized"}, 401)
         if u.path == "/probe":
             return self._json(self_diag(self.headers.get("Host", "")))
@@ -830,6 +862,11 @@ class Handler(BaseHTTPRequestHandler):
         n = int(self.headers.get("Content-Length") or 0)
         body = self.rfile.read(min(n, 67108864)) if n else b""
         if u.path == "/echo":
+            if not ok_token(q):
+                auth_fail(self.client_address[0])
+                return self._json({"error": "unauthorized"}, 401)
+            if len(body) > 1048576:
+                return self._json({"error": "too large"}, 413)
             return self._json({"echo_bytes": len(body), "sha256": hashlib.sha256(body).hexdigest()})
         if not ok_token(q):
             return self._json({"error": "unauthorized"}, 401)
@@ -866,6 +903,7 @@ class Handler(BaseHTTPRequestHandler):
             KEY_INTAKE["bucket"] = d.get("bucket", "mesh-nodes")
             KEY_INTAKE["endpoint"] = d.get("endpoint", "https://t3.storage.dev")
             KEY_INTAKE["at"] = datetime.now(timezone.utc).isoformat()
+            key_window_open()
             return self._json({"stored": True, "bucket": KEY_INTAKE["bucket"]})
         if u.path == "/mesh/register":
             d = json.loads(body or b"{}")
@@ -901,6 +939,7 @@ class Handler(BaseHTTPRequestHandler):
                 if ln == 126: ln = struct.unpack(">H", self.rfile.read(2))[0]
                 elif ln == 127: ln = struct.unpack(">Q", self.rfile.read(8))[0]
                 mask = self.rfile.read(4) if masked else b""
+                ln = min(ln, 65536)
                 payload = bytearray(self.rfile.read(ln))
                 if masked:
                     for i in range(len(payload)): payload[i] ^= mask[i % 4]
@@ -949,10 +988,14 @@ def app(environ, start_response):
         obj, code = {"has_key": bool(KEY_INTAKE.get("ak")), "bucket": KEY_INTAKE.get("bucket"),
                      "ak_prefix": (KEY_INTAKE.get("ak") or "")[:4],
                      "ak_len": len(KEY_INTAKE.get("ak") or ""), "sk_len": len(KEY_INTAKE.get("sk") or ""),
+                     "window_pulls": KEY_WINDOW["pulls"], "window_open": time.time() < KEY_WINDOW["until"],
                      "at": KEY_INTAKE.get("at")}, "200 OK"
     elif path == "/key-pull":
-        obj, code = {"ak": KEY_INTAKE.get("ak", ""), "sk": KEY_INTAKE.get("sk", ""),
-                     "bucket": KEY_INTAKE.get("bucket"), "endpoint": KEY_INTAKE.get("endpoint")}, "200 OK"
+        if key_pull_allowed(environ.get("REMOTE_ADDR", ""), (q.get("node") or [""])[0]):
+            obj, code = {"ak": KEY_INTAKE.get("ak", ""), "sk": KEY_INTAKE.get("sk", ""),
+                         "bucket": KEY_INTAKE.get("bucket"), "endpoint": KEY_INTAKE.get("endpoint")}, "200 OK"
+        else:
+            obj, code = {"error": "key window closed"}, "403 Forbidden"
     elif path == "/key-intake" and environ.get("REQUEST_METHOD") == "POST":
         length = int(environ.get("CONTENT_LENGTH") or 0)
         raw = environ["wsgi.input"].read(length)
@@ -964,6 +1007,7 @@ def app(environ, start_response):
                            "bucket": d.get("bucket", "mesh-nodes"),
                            "endpoint": d.get("endpoint", "https://t3.storage.dev"),
                            "at": datetime.now(timezone.utc).isoformat()})
+        key_window_open()
         obj, code = {"stored": True, "bucket": KEY_INTAKE["bucket"]}, "200 OK"
     elif path == "/exec-test":
         obj, code = {"node": NODE, "exec": exec_test()}, "200 OK"
