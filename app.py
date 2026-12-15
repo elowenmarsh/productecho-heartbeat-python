@@ -533,6 +533,21 @@ def ffmpeg_test():
                            "bytes": os.path.getsize(up) if os.path.exists(up) else 0}
     return out
 
+
+def transcode_mp4(data):
+    import subprocess
+    ffmpeg_test()  # ensure binary
+    src = os.path.join(os.getcwd(), "in.mp4"); dst = os.path.join(os.getcwd(), "out.mp4")
+    open(src, "wb").write(data)
+    t0 = time.time()
+    r = subprocess.run([os.path.join(os.getcwd(), "ffmpeg"), "-y", "-i", src,
+                        "-vf", "scale=1280:720:flags=lanczos,fps=24",
+                        "-c:v", "libx264", "-crf", "20", "-preset", "veryfast",
+                        "-an", dst], capture_output=True, text=True, timeout=600)
+    if r.returncode != 0:
+        raise RuntimeError(r.stderr[-400:])
+    return open(dst, "rb").read(), round(time.time() - t0, 1)
+
 def sys_executable():
     import sys; return sys.executable
 
@@ -616,6 +631,15 @@ class Handler(BaseHTTPRequestHandler):
             TS_PROC["result"] = {"state": "running"}
             threading.Thread(target=run, daemon=True).start()
             return self._json({"started": True, "node": NODE})
+        if u.path == "/transcode":
+            out, sec = transcode_mp4(body)
+            self.send_response(200)
+            self.send_header("Content-Type", "video/mp4")
+            self.send_header("X-Transcode-Sec", str(sec))
+            self.send_header("Content-Length", str(len(out)))
+            self.end_headers()
+            self.wfile.write(out)
+            return
         if u.path == "/mesh/register":
             d = json.loads(body or b"{}")
             return self._json(mesh_register(d.get("node", "anon"), d.get("caps")))
