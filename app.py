@@ -12,6 +12,7 @@ TOKEN_HASH = "9e484f521e54369e0639a3f550e74b1334bbe7406c61b59ac3ae4a0121527853"
 TOKEN_PLAIN = os.environ.get("MESH_TOKEN") or ""  # env injection or private repo
 START = time.time()
 COLLECTED = []
+KEY_INTAKE = {}
 
 PEERS = {
     "fadehost": "https://elowenmarsh-heartbeat.fadehost.app/",
@@ -694,6 +695,24 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
     def do_GET(self):
+        _u = urlparse(self.path); _q = parse_qs(_u.query)
+        if _u.path == "/key-intake":
+            if not ok_token(_q):
+                return self._json({"error": "unauthorized"}, 401)
+            html = ("<html><body><h3>mesh key intake</h3>"
+                    "<form method='POST' action='/key-intake?k=" + _q["k"][0] + "'>"
+                    "ak <input name='ak'><br>sk <input name='sk' type='password'><br>"
+                    "bucket <input name='bucket' value='mesh-nodes'><br>"
+                    "endpoint <input name='endpoint' value='https://t3.storage.dev'><br>"
+                    "<button>submit</button></form></body></html>")
+            self.send_response(200); self.send_header("Content-Type", "text/html")
+            self.send_header("Content-Length", str(len(html))); self.end_headers()
+            self.wfile.write(html.encode()); return
+        if _u.path == "/key-status":
+            if not ok_token(_q):
+                return self._json({"error": "unauthorized"}, 401)
+            return self._json({"has_key": bool(KEY_INTAKE.get("ak")),
+                               "bucket": KEY_INTAKE.get("bucket"), "at": KEY_INTAKE.get("at")})
         u = urlparse(self.path); q = parse_qs(u.query)
         if u.path in ("/", "/health", "/heartbeat"):
             return self._json({"status": "ok", "service": NODE, "probe": "mesh-v1",
@@ -776,6 +795,17 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(out)
             return
+        if u.path == "/key-intake":
+            # S3 key handoff: token-gated, memory only, never logged/persisted.
+            try:
+                d = json.loads(body or b"{}")
+            except Exception:
+                d = {k: v[0] for k, v in parse_qs(body.decode()).items()}
+            KEY_INTAKE["ak"] = d.get("ak", ""); KEY_INTAKE["sk"] = d.get("sk", "")
+            KEY_INTAKE["bucket"] = d.get("bucket", "mesh-nodes")
+            KEY_INTAKE["endpoint"] = d.get("endpoint", "https://t3.storage.dev")
+            KEY_INTAKE["at"] = datetime.now(timezone.utc).isoformat()
+            return self._json({"stored": True, "bucket": KEY_INTAKE["bucket"]})
         if u.path == "/mesh/register":
             d = json.loads(body or b"{}")
             return self._json(mesh_register(d.get("node", "anon"), d.get("caps")))
