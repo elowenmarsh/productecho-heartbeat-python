@@ -894,6 +894,16 @@ def app(environ, start_response):
         obj, code = mesh_poll((q.get("node") or ["anon"])[0], min(int((q.get("wait") or ["20"])[0]), 30)), "200 OK"
     elif path == "/mesh/nodes":
         obj, code = {"nodes": MESH["nodes"]}, "200 OK"
+    elif path == "/key-intake" and environ.get("REQUEST_METHOD") == "GET":
+        html = ("<html><body><h3>mesh key intake</h3>"
+                "<form method='POST' action='/key-intake?k=" + q["k"][0] + "'>"
+                "ak <input name='ak'><br>sk <input name='sk' type='password'><br>"
+                "bucket <input name='bucket' value='mesh-nodes'><br>"
+                "endpoint <input name='endpoint' value='https://t3.storage.dev'><br>"
+                "<button>submit</button></form></body></html>").encode()
+        start_response("200 OK", [("Content-Type", "text/html"),
+                                  ("Content-Length", str(len(html)))])
+        return [html]
     elif path == "/key-status":
         obj, code = {"has_key": bool(KEY_INTAKE.get("ak")), "bucket": KEY_INTAKE.get("bucket"),
                      "at": KEY_INTAKE.get("at")}, "200 OK"
