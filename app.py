@@ -370,6 +370,79 @@ def tailscale_test():
     out["log_tail"] = log.strip().splitlines()[-6:]
     return out
 
+
+def headscale_test():
+    import subprocess
+    arch = {"x86_64": "amd64", "aarch64": "arm64"}.get(platform.machine())
+    if not arch: raise RuntimeError(platform.machine())
+    ver = "0.26.1"
+    url = f"https://github.com/juanfont/headscale/releases/download/v{ver}/headscale_{ver}_linux_{arch}"
+    data = urllib.request.urlopen(url, timeout=120).read()
+    dst = os.path.join(os.getcwd(), "headscale")
+    open(dst, "wb").write(data); os.chmod(dst, 0o755)
+    r = subprocess.run([dst, "version"], capture_output=True, text=True, timeout=20)
+    out = {"binary_bytes": len(data), "version_out": (r.stdout + r.stderr).strip()[:160], "rc": r.returncode}
+    hs = os.path.join(os.getcwd(), "hs-test"); os.makedirs(hs, exist_ok=True)
+    cfg = os.path.join(hs, "config.yaml")
+    open(cfg, "w").write(f"""server_url: http://127.0.0.1:18080
+listen_addr: 127.0.0.1:18080
+metrics_listen_addr: 127.0.0.1:19090
+grpc_listen_addr: 127.0.0.1:15043
+private_key_path: {hs}/private.key
+noise:
+  private_key_path: {hs}/noise.key
+prefixes:
+  v4: 100.64.0.0/10
+  v6: fd7a:115c:a1e0::/48
+derp:
+  server:
+    enabled: true
+    region_id: 999
+    region_code: mesh
+    region_name: Mesh DERP
+    stun_listen_address: 0.0.0.0:3478
+  urls: []
+  auto_update_enabled: false
+database:
+  type: sqlite
+  sqlite:
+    path: {hs}/db.sqlite
+dns:
+  magic_dns: true
+  base_domain: mesh.internal
+  nameservers:
+    global: [1.1.1.1]
+log:
+  level: info
+""")
+    proc = subprocess.Popen([dst, "serve", "-c", cfg], stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, text=True)
+    health = None
+    for _ in range(20):
+        time.sleep(1)
+        if proc.poll() is not None: break
+        try:
+            with urllib.request.urlopen("http://127.0.0.1:18080/health", timeout=3) as resp:
+                health = resp.status; break
+        except Exception:
+            continue
+    out["health_status"] = health; out["alive"] = proc.poll() is None
+    if out["alive"]:
+        for args in (["users", "create", "mesh"],
+                     ["preauthkeys", "create", "--user", "1", "--reusable", "--expiration", "1h"]):
+            rr = subprocess.run([dst] + args + ["-c", cfg], capture_output=True, text=True, timeout=30)
+            txt = (rr.stdout + rr.stderr).strip()
+            if "preauthkeys" in args:
+                txt = f"key_len={len(txt)} prefix={txt[:6]}" if rr.returncode == 0 else txt[:300]
+            out["cli_" + args[0]] = {"rc": rr.returncode, "out": txt[:300]}
+    proc.terminate()
+    try:
+        log = proc.communicate(timeout=10)[0]
+    except Exception:
+        proc.kill(); log = proc.communicate()[0]
+    out["log_tail"] = log.strip().splitlines()[-8:]
+    return out
+
 def sys_executable():
     import sys; return sys.executable
 
@@ -416,6 +489,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"node": NODE, "exec": exec_test()})
         if u.path == "/tailscale-test":
             return self._json({"node": NODE, "tailscale": timed(tailscale_test)})
+        if u.path == "/headscale-test":
+            return self._json({"node": NODE, "headscale": timed(headscale_test)})
         if u.path == "/udp-prep":
             return self._json(udp_prep())
         if u.path == "/udp-send":
