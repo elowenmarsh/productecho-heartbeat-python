@@ -116,6 +116,13 @@ def handle_client(conn):
             body = json.dumps(obj).encode()
             conn.sendall(f"HTTP/1.1 {code} OK\r\nContent-Type: application/json\r\n"
                          f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode() + body)
+            try:
+                conn.shutdown(socket.SHUT_WR)
+                conn.settimeout(2)
+                while conn.recv(4096):
+                    pass
+            except Exception:
+                pass
             return
         upstream = socket.create_connection(("127.0.0.1", 18080), timeout=30)
         upstream.sendall(head + b"\r\n\r\n" + rest)
