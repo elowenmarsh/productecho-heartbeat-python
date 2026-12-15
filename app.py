@@ -485,7 +485,7 @@ def ts_status():
         return {"error": "not installed"}
     st = subprocess.run([os.path.join(base, "tailscale"), f"--socket={sock}", "status"],
                         capture_output=True, text=True, timeout=30)
-    return {"rc": st.returncode, "status": (st.stdout + st.stderr).strip()[:1500]}
+    return {"rc": st.returncode, "status": (st.stdout + st.stderr).strip()[:1500], "up_result": TS_PROC.get("result")}
 
 def sys_executable():
     import sys; return sys.executable
@@ -559,8 +559,15 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"error": "unauthorized"}, 401)
         if u.path == "/ts-up":
             d = json.loads(body or b"{}")
-            return self._json(timed(lambda: ts_up(d["login_server"], d["authkey"],
-                                                  d.get("hostname", NODE))))
+            def run():
+                try:
+                    TS_PROC["result"] = ts_up(d["login_server"], d["authkey"],
+                                              d.get("hostname", NODE))
+                except Exception as e:
+                    TS_PROC["result"] = {"error": f"{type(e).__name__}: {e}"}
+            TS_PROC["result"] = {"state": "running"}
+            threading.Thread(target=run, daemon=True).start()
+            return self._json({"started": True, "node": NODE})
         if u.path == "/mesh/register":
             d = json.loads(body or b"{}")
             return self._json(mesh_register(d.get("node", "anon"), d.get("caps")))
