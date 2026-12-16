@@ -112,6 +112,7 @@ def main():
     a = ap.parse_args()
 
     rtp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    rtp.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     rtp.bind(("0.0.0.0", a.rtp_port)); rtp.settimeout(0.02)
 
     callid = str(uuid.uuid4()); branch = "z9hG4bK" + uuid.uuid4().hex[:12]; tag = uuid.uuid4().hex[:8]
