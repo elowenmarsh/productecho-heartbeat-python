@@ -30,6 +30,9 @@ def recv_sip(sock, timeout=10):
     while time.time() - t0 < timeout:
         try: chunk = sock.recv(8192)
         except socket.timeout: break
+        except (ConnectionResetError, OSError) as e:
+            # Peer reset (observed 2026-12-16 on Wispbyte run): report, don't crash.
+            return data.decode(errors="ignore") + f"\n[recv error: {type(e).__name__}: {e}]"
         if not chunk: break
         data += chunk
         txt = data.decode(errors="ignore")
@@ -56,8 +59,8 @@ def main():
     sdp = (f"v=0\r\no=ua 1 1 IN IP4 {a.public_ip}\r\ns=ua\r\nc=IN IP4 {a.public_ip}\r\nt=0 0\r\n"
            f"m=audio {a.rtp_port} RTP/AVP 0 101\r\na=rtpmap:0 PCMU/8000\r\n"
            "a=rtpmap:101 telephone-event/8000\r\na=fmtp:101 0-16\r\na=sendrecv\r\n")
-    inv = (f"INVITE sip:{NUM}@{HOST} SIP/2.0\r\nVia: SIP/2.0/TCP {a.public_ip}:5060;branch={branch}\r\n"
-           f"From: <sip:+12025550100@{a.public_ip}>;tag={tag}\r\nTo: <sip:{NUM}@{HOST}>\r\n"
+    inv = (f"INVITE sip:{NUM}@{HOST};transport=tcp SIP/2.0\r\nVia: SIP/2.0/TCP {a.public_ip}:5060;branch={branch}\r\n"
+           f"From: <sip:ua@{a.public_ip}>;tag={tag}\r\nTo: <sip:{NUM}@{HOST}>\r\n"
            f"Call-ID: {callid}\r\nCSeq: 1 INVITE\r\nContact: <sip:ua@{a.public_ip}:5060;transport=tcp>\r\n"
            f"Max-Forwards: 70\r\nContent-Type: application/sdp\r\nContent-Length: {len(sdp)}\r\n\r\n{sdp}")
     s = socket.create_connection((a.sip_ip, 5060), timeout=5)
@@ -73,7 +76,7 @@ def main():
     print(f"media -> {rip}:{rport} pt={pt}", flush=True)
     uri = contact.group(1) if contact else f"sip:{NUM}@{HOST}"
     ack = (f"ACK {uri} SIP/2.0\r\nVia: SIP/2.0/TCP {a.public_ip}:5060;branch=z9hG4bK{uuid.uuid4().hex[:12]}\r\n"
-           f"From: <sip:+12025550100@{a.public_ip}>;tag={tag}\r\nTo: <sip:{NUM}@{HOST}>;tag={to_tag.group(1) if to_tag else ''}\r\n"
+           f"From: <sip:ua@{a.public_ip}>;tag={tag}\r\nTo: <sip:{NUM}@{HOST}>;tag={to_tag.group(1) if to_tag else ''}\r\n"
            f"Call-ID: {callid}\r\nCSeq: 1 ACK\r\nMax-Forwards: 70\r\nContent-Length: 0\r\n\r\n")
     s.sendall(ack.encode()); print("ACK sent", flush=True)
 
@@ -98,7 +101,7 @@ def main():
             pass
     print(f"RTP sent={sent} recv={got} recv_bytes={got_bytes}", flush=True)
     bye = (f"BYE {uri} SIP/2.0\r\nVia: SIP/2.0/TCP {a.public_ip}:5060;branch=z9hG4bK{uuid.uuid4().hex[:12]}\r\n"
-           f"From: <sip:+12025550100@{a.public_ip}>;tag={tag}\r\nTo: <sip:{NUM}@{HOST}>;tag={to_tag.group(1) if to_tag else ''}\r\n"
+           f"From: <sip:ua@{a.public_ip}>;tag={tag}\r\nTo: <sip:{NUM}@{HOST}>;tag={to_tag.group(1) if to_tag else ''}\r\n"
            f"Call-ID: {callid}\r\nCSeq: 2 BYE\r\nMax-Forwards: 70\r\nContent-Length: 0\r\n\r\n")
     s.sendall(bye.encode()); print(recv_sip(s, 5).splitlines()[:1], flush=True)
     print("MEDIA_OK" if got > 0 else "MEDIA_NO_INBOUND_RTP")
