@@ -250,6 +250,8 @@ def sip_call(pl):
     code=urllib.request.urlopen(url, timeout=30).read()
     open("sip_ua.py","wb").write(code)
     args=[sys.executable,"sip_ua.py","--sip-ip",pl.get("sip_ip","161.115.183.247"),"--public-ip",pl.get("public_ip","78.154.103.28"),"--rtp-port",str(pl.get("rtp_port",16077)),"--dtmf",pl.get("dtmf","123456"),"--seconds",str(pl.get("seconds",12))]
+    if pl.get("tls"): args.append("--tls")
+    if pl.get("sip_port"): args+=["--sip-port",str(pl["sip_port"])]
     r=subprocess.run(args,capture_output=True,text=True,timeout=90)
     return {"rc":r.returncode,"out":r.stdout[-1500:],"err":r.stderr[-500:]}
 

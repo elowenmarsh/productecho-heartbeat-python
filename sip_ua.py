@@ -3,7 +3,7 @@
 Run on a node with outbound UDP (e.g. Wispbyte). Stdlib only.
 Usage: sip_ua.py --sip-ip 161.115.183.247 --public-ip 78.154.103.28 --rtp-port 16077 --dtmf 123456 --seconds 12
 """
-import argparse, socket, struct, time, uuid, re, sys
+import argparse, socket, ssl, struct, time, uuid, re, sys
 
 HOST = "3yiiwdagwfh.sip.livekit.cloud"
 NUM = "+12068644244"
@@ -50,6 +50,8 @@ def main():
     ap.add_argument("--rtp-port", type=int, default=16077)
     ap.add_argument("--dtmf", default="123456")
     ap.add_argument("--seconds", type=int, default=12)
+    ap.add_argument("--tls", action="store_true", help="TLS to 5061")
+    ap.add_argument("--sip-port", type=int, default=0)
     a = ap.parse_args()
 
     rtp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -63,7 +65,9 @@ def main():
            f"From: <sip:ua@{a.public_ip}>;tag={tag}\r\nTo: <sip:{NUM}@{HOST}>\r\n"
            f"Call-ID: {callid}\r\nCSeq: 1 INVITE\r\nContact: <sip:ua@{a.public_ip}:5060;transport=tcp>\r\n"
            f"Max-Forwards: 70\r\nContent-Type: application/sdp\r\nContent-Length: {len(sdp)}\r\n\r\n{sdp}")
-    s = socket.create_connection((a.sip_ip, 5060), timeout=5)
+    port=a.sip_port or (5061 if a.tls else 5060)
+    raw=socket.create_connection((a.sip_ip, port), timeout=5)
+    s=ssl.create_default_context().wrap_socket(raw, server_hostname=HOST) if a.tls else raw
     s.sendall(inv.encode())
     resp = recv_sip(s, 15)
     print("\n".join(l for l in resp.splitlines() if l.startswith(("SIP/2.0", "Contact:"))), flush=True)
