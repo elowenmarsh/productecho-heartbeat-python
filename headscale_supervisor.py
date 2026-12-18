@@ -1,5 +1,6 @@
 """Headscale supervisor for Omeganodes: headscale on 18080, python proxy on PORT.
-Admin endpoints (mesh token): /mesh-admin/preauth, /mesh-admin/nodes
+Admin endpoints (mesh token): preauth/nodes/users/register/users-create/
+nodes-delete/users-delete/nodes-tag/backup/restore (v2 2026-12-18)
 """
 import hashlib, json, os, platform, subprocess, threading, time, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -23,11 +24,14 @@ def ensure_binary():
 def write_config():
     policy = os.path.join(HS, "policy.hujson")
     open(policy, "w").write("""{
-  "tagOwners": { "tag:mesh-node": ["mesh@"], "tag:mesh-hub": ["mesh@"] },
+  "tagOwners": { "tag:mesh-node": ["mesh@"], "tag:mesh-hub": ["mesh@"],
+                 "tag:test-peer": ["mesh@"] },
   "acls": [
     { "action": "accept", "src": ["tag:mesh-node"],
       "dst": ["tag:mesh-node:80,443,8000,8080,16077", "tag:mesh-hub:80,443,8000,8080"] },
-    { "action": "accept", "proto": "icmp", "src": ["tag:mesh-node"], "dst": ["tag:mesh-node:*"] }
+    { "action": "accept", "proto": "icmp", "src": ["tag:mesh-node"], "dst": ["tag:mesh-node:*"] },
+    { "action": "accept", "src": ["test@"], "dst": ["tag:test-peer:80,443,8000,8080"] },
+    { "action": "accept", "src": ["tag:test-peer"], "dst": ["test@:80,443,8000,8080"] }
   ]
 }
 """)
@@ -84,27 +88,80 @@ def bootstrap_user():
                     break
         except Exception:
             continue
-    rc, out = cli("users", "create", "mesh")
-    print("users create", rc, out[:200], flush=True)
+    for u in ("mesh", "test"):
+        rc, out = cli("users", "create", u)
+        print("users create", u, rc, out[:120], flush=True)
 
 import socket, select
 from urllib.parse import urlparse, parse_qs
 
-def admin_reply(path, q):
+PROC = {"proc": None}
+def restart_headscale():
+    proc = PROC.get("proc")
+    if proc and proc.poll() is None:
+        proc.terminate()
+        try: proc.wait(timeout=15)
+        except Exception: proc.kill()
+    PROC["proc"] = subprocess.Popen([BIN, "serve", "-c", CFG])
+    return PROC["proc"].pid
+
+def admin_reply(path, q, body=b""):
     k = (q.get("k") or [""])[0]
     if hashlib.sha256(k.encode()).hexdigest() != TOKEN_HASH:
         return 401, {"error": "unauthorized"}
+    def arg(name, default=""):
+        return (q.get(name) or [default])[0]
     if path == "/mesh-admin/preauth":
-        rc, out = cli("preauthkeys", "create", "--user", "1", "--reusable",
-                      "--expiration", "2160h")
+        rc, out = cli("preauthkeys", "create", "--user", arg("user", "1"),
+                      "--reusable", "--expiration", "2160h")
         key = out.splitlines()[0].strip() if rc == 0 and out else ""
         return (200 if rc == 0 else 500), {"rc": rc, "authkey": key}
     if path == "/mesh-admin/nodes":
         rc, out = cli("nodes", "list")
-        return 200, {"rc": rc, "out": out[:4000]}
+        return 200, {"rc": rc, "out": out[:6000]}
     if path == "/mesh-admin/users":
         rc, out = cli("users", "list")
         return 200, {"rc": rc, "out": out[:2000]}
+    if path == "/mesh-admin/register":
+        # key = registration key from /register/<key> page; user = username or id
+        rc, out = cli("nodes", "register", "--user", arg("user", "test"),
+                      "--key", arg("key"))
+        return (200 if rc == 0 else 500), {"rc": rc, "out": out[:1000]}
+    if path == "/mesh-admin/users-create":
+        rc, out = cli("users", "create", arg("name"))
+        return (200 if rc == 0 else 500), {"rc": rc, "out": out[:500]}
+    if path == "/mesh-admin/users-delete":
+        rc, out = cli("users", "delete", "--identifier", arg("id"))
+        return (200 if rc == 0 else 500), {"rc": rc, "out": out[:500]}
+    if path == "/mesh-admin/nodes-delete":
+        rc, out = cli("nodes", "delete", "--identifier", arg("id"))
+        return (200 if rc == 0 else 500), {"rc": rc, "out": out[:500]}
+    if path == "/mesh-admin/nodes-tag":
+        rc, out = cli("nodes", "tag", "--identifier", arg("id"),
+                      "--tags", arg("tags"))
+        return (200 if rc == 0 else 500), {"rc": rc, "out": out[:500]}
+    if path == "/mesh-admin/backup":
+        import base64, io, tarfile
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+            for name in ("db.sqlite", "private.key", "noise.key", "derp.key"):
+                fp = os.path.join(HS, name)
+                if os.path.exists(fp):
+                    tf.add(fp, arcname=name)
+        return 200, {"rc": 0, "b64": base64.b64encode(buf.getvalue()).decode(),
+                     "bytes": len(buf.getvalue())}
+    if path == "/mesh-admin/restore":
+        import base64, io, tarfile
+        try:
+            data = base64.b64decode(json.loads(body or b"{}").get("b64", ""))
+            with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tf:
+                for m in tf.getmembers():
+                    if m.name in ("db.sqlite", "private.key", "noise.key", "derp.key"):
+                        open(os.path.join(HS, m.name), "wb").write(tf.extractfile(m).read())
+            pid = restart_headscale()
+            return 200, {"rc": 0, "pid": pid}
+        except Exception as e:
+            return 500, {"rc": 1, "error": type(e).__name__}
     return 404, {"error": "not found"}
 
 def handle_client(conn):
@@ -126,7 +183,16 @@ def handle_client(conn):
         u = urlparse(target)
         if u.path.startswith("/mesh-admin/") or u.path in ("/", "/healthz"):
             if u.path.startswith("/mesh-admin/"):
-                code, obj = admin_reply(u.path, parse_qs(u.query))
+                clen = 0
+                for line in lines[1:]:
+                    if line.lower().startswith("content-length:"):
+                        clen = int(line.split(":", 1)[1].strip() or 0)
+                body = rest
+                while len(body) < clen:
+                    chunk = conn.recv(65536)
+                    if not chunk: break
+                    body += chunk
+                code, obj = admin_reply(u.path, parse_qs(u.query), body[:clen])
             else:
                 code, obj = 200, {"status": "ok", "service": "headscale-hub", "probe": "mesh-v1"}
             body = json.dumps(obj).encode()
@@ -201,7 +267,7 @@ def mesh_admin_loop():
 if __name__ == "__main__":
     ensure_binary()
     CFG = write_config()
-    proc = subprocess.Popen([BIN, "serve", "-c", CFG])
+    proc = subprocess.Popen([BIN, "serve", "-c", CFG]); PROC["proc"] = proc
     threading.Thread(target=bootstrap_user, daemon=True).start()
     threading.Thread(target=mesh_admin_loop, daemon=True).start()
     port = int(os.environ.get("PORT", "8000"))
